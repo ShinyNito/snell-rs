@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "snell"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -648,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "snell-config"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "proptest",
  "snell-protocol",
@@ -658,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "snell-protocol"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "snell-runtime"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "asyncband",
  "bytes",
@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "snell-sockopt"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "libc",
  "rustix",
@@ -698,7 +698,7 @@ dependencies = [
 
 [[package]]
 name = "snell-testkit"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "proptest",
@@ -999,7 +999,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "xtask"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",

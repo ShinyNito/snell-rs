@@ -16,7 +16,7 @@ unsafe-raw = ["snell-protocol/unsafe-raw"]
 bytes.workspace = true
 asyncband = { version = "0.8.1", features = ["semaphore", "shutdown", "singleflight"] }
 thread_local = "1"
-snell-protocol = { path = "../snell-protocol", version = "0.2.3" }
+snell-protocol = { path = "../snell-protocol", version = "0.3.0" }
 socket2 = { version = "0.6", features = ["all"] }
 thiserror.workspace = true
 tracing.workspace = true
@@ -30,7 +30,7 @@ tokio = { workspace = true, features = [
 ] }
 
 [target.'cfg(unix)'.dependencies]
-snell-sockopt = { path = "../snell-sockopt", version = "0.2.3" }
+snell-sockopt = { path = "../snell-sockopt", version = "0.3.0" }
 rustix = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
@@ -38,7 +38,7 @@ rustix = { workspace = true }
 
 [dev-dependencies]
 proptest.workspace = true
-snell-testkit = { path = "../snell-testkit", version = "0.2.3" }
+snell-testkit = { path = "../snell-testkit", version = "0.3.0" }
 tokio = { workspace = true, features = [
   "io-util",
   "macros",

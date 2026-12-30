@@ -23,12 +23,12 @@ unsafe-raw = ["snell-runtime/unsafe-raw"]
 anyhow.workspace = true
 clap.workspace = true
 mimalloc = { workspace = true, optional = true }
-snell-config = { path = "../snell-config", version = "0.2.3" }
-snell-runtime = { path = "../snell-runtime", version = "0.2.3" }
+snell-config = { path = "../snell-config", version = "0.3.0" }
+snell-runtime = { path = "../snell-runtime", version = "0.3.0" }
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-snell-testkit = { path = "../snell-testkit", version = "0.2.3" }
+snell-testkit = { path = "../snell-testkit", version = "0.3.0" }
 tokio = { workspace = true, features = [
   "io-util",
   "macros",

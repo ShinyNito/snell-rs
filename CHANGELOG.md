@@ -4,6 +4,28 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 0.3.0 - 2026-12-30
+
+The client and server now choose their network worker count at startup. Existing INI files and the v4, v5, and v6 wire formats remain compatible. Rust callers need to update the runtime and buffer APIs described below. All crates remain unpublished.
+
+### Added
+- Use `--workers N` on either endpoint to select 1–64 network workers. The default is the available CPU parallelism, capped at 64, with a fallback of 1 if detection fails. The startup log reports the selected count.
+
+### Changed
+- Each worker runs a single-threaded Tokio runtime. Connections stay on the accepting thread, and the client reuses idle tunnels on that thread within a shared capacity limit. Workers share handshake and session limits, replay protection, and shutdown coordination. Shutdown stops new accepts and allows up to five seconds for open tunnels to drain.
+- TCP forwarding keeps both directions in one task. It batches up to 32 records for encoding and 16 for decoding, writes single slices directly, and tracks each record's split point for vectored writes. Bounded buffers release empty storage while waiting for traffic or reuse. UDP allocates receive storage when a socket becomes readable.
+- DNS uses the system resolver through Tokio, with a three-second timeout and IPv4 preference. Asyncband limits concurrent lookups and combines simultaneous requests for the same host. The Hickory cache and its `dns_max` and `dns_ttl` settings were removed. Key derivation runs in a separate bounded pool.
+- Replaced `ring` with `aws-lc-rs` and isolated platform socket options in `snell-sockopt`. Both `snell-protocol` and `snell-runtime` now forbid unsafe code.
+- Rust callers can start either endpoint with `run_workers` and `Endpoint` in place of `run_client` or `run_server`. Remove `BufferPool` and the `buffers` configuration fields, construct UDP options with `UdpOptions::default()`, and use the bounded `writable()` interfaces on buffers and reservations for direct reads.
+
+### Fixed
+- Bounded the retry loop for v4 padding selection so a degenerate entropy source cannot make it loop indefinitely.
+
+### Tests and maintenance
+- Converted the golden wire vectors from JSON to hex. Added property tests for protocol parsing, datagram boundaries, buffer reservations, and configuration handling. Process tests cover worker selection, TCP and UDP relay, tunnel reuse, and shutdown.
+- CI cross-builds targets missing from native test jobs. Release builds retain the per-CPU archives and use `musl-gcc` for C dependencies on musl targets.
+- Updated the security policy with the supported release, maintainer, and private reporting process.
+
 ## 0.2.3 - 2026-11-07
 
 UDP reply compatibility with Surge behind a SOCKS5 upstream, plus server UDP logging. TCP behavior, golden wire fixtures, configuration files, and CLI flags are unchanged. All crates remain unpublished; source users of `encode_udp_response` and `udp_response_len` must pass a `SocketAddr` source.
