@@ -1,0 +1,2 @@
+# UDP request domain example.com:53 plus payload 'hello'.
+010b6578616d706c652e636f6d003568656c6c6f

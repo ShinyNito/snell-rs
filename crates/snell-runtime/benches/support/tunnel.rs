@@ -1,13 +1,10 @@
 //! Worker processes and echo traffic for the staggered tunnel benchmark.
 use snell_protocol::{ProtocolFlavor, ProtocolSelection, Psk};
-use snell_runtime::{
-    BufferPool, ClientConfig, Outbound, ServerConfig, UdpOptions, serve_client, serve_server,
-};
+use snell_runtime::{ClientConfig, Outbound, ServerConfig, UdpOptions, serve_client, serve_server};
 pub(crate) use snell_testkit::oracle::socks5_connect;
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 const PSK: &[u8] = b"0123456789abcdef";
@@ -50,15 +47,6 @@ async fn role(args: &[String]) -> io::Result<()> {
         "v6u" => ProtocolFlavor::V6Unshaped,
         _ => panic!("unknown benchmark flavor"),
     };
-    let buffers = Arc::new(BufferPool::default());
-    let stats = Arc::clone(&buffers);
-    std::thread::spawn(move || {
-        for line in io::stdin().lock().lines() {
-            assert_eq!(line.unwrap(), "stats");
-            println!("{}", stats.leased_bytes());
-            io::stdout().flush().unwrap();
-        }
-    });
     let psk = Psk::new(PSK).unwrap();
     let result = if args[0] == "--role=server" {
         serve_server(
@@ -68,8 +56,7 @@ async fn role(args: &[String]) -> io::Result<()> {
                 psk,
                 selection: ProtocolSelection::Exact(flavor),
                 outbound: Outbound::Direct,
-                buffers,
-                udp: UdpOptions::new().unwrap(),
+                udp: UdpOptions::default(),
                 tcp_brutal: None,
             },
             std::future::pending(),
@@ -84,8 +71,7 @@ async fn role(args: &[String]) -> io::Result<()> {
                 psk,
                 version: flavor,
                 pool: None,
-                buffers,
-                udp: UdpOptions::new().unwrap(),
+                udp: UdpOptions::default(),
             },
             std::future::pending(),
         )
@@ -96,31 +82,21 @@ async fn role(args: &[String]) -> io::Result<()> {
 
 pub(crate) struct Process {
     child: Child,
-    output: io::BufReader<std::process::ChildStdout>,
     pub(crate) addr: SocketAddr,
 }
 impl Process {
     pub(crate) fn start(args: &[&str]) -> io::Result<Self> {
         let mut child = Command::new(std::env::current_exe()?)
             .args(args)
-            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
         let mut output = io::BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
         output.read_line(&mut line)?;
         let addr = line.trim().parse().map_err(io::Error::other)?;
-        Ok(Self {
-            child,
-            output,
-            addr,
-        })
+        Ok(Self { child, addr })
     }
-    pub(crate) fn snapshot(&mut self) -> io::Result<(u64, u64)> {
-        writeln!(self.child.stdin.as_mut().unwrap(), "stats")?;
-        let mut line = String::new();
-        self.output.read_line(&mut line)?;
-        let leased = line.trim().parse().map_err(io::Error::other)?;
+    pub(crate) fn snapshot(&self) -> io::Result<u64> {
         let rss = Command::new("ps")
             .args(["-o", "rss=", "-p", &self.child.id().to_string()])
             .output()?;
@@ -130,7 +106,7 @@ impl Process {
             .trim()
             .parse()
             .unwrap();
-        Ok((rss, leased))
+        Ok(rss)
     }
 }
 impl Drop for Process {

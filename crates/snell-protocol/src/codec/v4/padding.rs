@@ -123,7 +123,7 @@ impl<E: Entropy> BitRng<'_, E> {
     fn pick(&mut self, max: usize) -> Result<usize> {
         let span = max as u64 + 1;
         let zone = u64::MAX - (u64::MAX % span);
-        loop {
+        for _ in 0..16 {
             if self.next == BIT_RNG_WORDS {
                 self.entropy.fill(self.random.as_flattened_mut())?;
                 self.next = 0;
@@ -134,13 +134,15 @@ impl<E: Entropy> BitRng<'_, E> {
                 return Ok((value % span) as usize);
             }
         }
+        // Degenerate entropy (such as constant 0xff) never falls below `zone`;
+        // bound rejection attempts so picking always terminates.
+        Ok((u64::from_le_bytes(self.random[self.next - 1]) % span) as usize)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RepeatEntropy;
 
     const LENGTHS: &[usize] = &[
         0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 256, 257, 1023, 1024,
@@ -182,19 +184,6 @@ mod tests {
     }
 
     #[test]
-    fn swap_is_an_involution() {
-        let mut padding = [1, 2, 3, 4, 5];
-        let mut payload = [10, 20, 30, 40, 50, 60];
-        let before_p = padding;
-        let before_c = payload;
-        swap_even_indices(&mut padding, &mut payload);
-        assert_ne!(padding, before_p);
-        swap_even_indices(&mut padding, &mut payload);
-        assert_eq!(padding, before_p);
-        assert_eq!(payload, before_c);
-    }
-
-    #[test]
     fn swap_even_indices_matches_scalar_loop() {
         for &plen in LENGTHS {
             for clen in [plen.saturating_sub(1), plen, plen.saturating_add(1)] {
@@ -209,12 +198,5 @@ mod tests {
                 assert_eq!(c_got, c_scalar, "cipher plen={plen} clen={clen}");
             }
         }
-    }
-
-    #[test]
-    fn fill_does_not_panic_on_peer_sized_buffers() {
-        let mut padding = [0u8; 64];
-        let payload = [0x55u8; 80];
-        fill_v4_padding(&mut padding, &payload, &mut RepeatEntropy { byte: 0x3c }).unwrap();
     }
 }

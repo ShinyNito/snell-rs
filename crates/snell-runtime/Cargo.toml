@@ -13,10 +13,10 @@ default = []
 unsafe-raw = ["snell-protocol/unsafe-raw"]
 
 [dependencies]
-crossbeam-queue = "0.3"
-snell-protocol = { path = "../snell-protocol", version = "0.2.3" }
 bytes.workspace = true
-hickory-resolver.workspace = true
+asyncband = { version = "0.8.1", features = ["semaphore", "shutdown", "singleflight"] }
+thread_local = "1"
+snell-protocol = { path = "../snell-protocol", version = "0.2.3" }
 socket2 = { version = "0.6", features = ["all"] }
 thiserror.workspace = true
 tracing.workspace = true
@@ -26,18 +26,18 @@ tokio = { workspace = true, features = [
   "net",
   "rt",
   "signal",
-  "sync",
   "time",
 ] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+snell-sockopt = { path = "../snell-sockopt", version = "0.2.3" }
 rustix = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 rustix = { workspace = true }
 
 [dev-dependencies]
+proptest.workspace = true
 snell-testkit = { path = "../snell-testkit", version = "0.2.3" }
 tokio = { workspace = true, features = [
   "io-util",

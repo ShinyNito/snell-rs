@@ -1,9 +1,9 @@
-use libc::TCP_FASTOPEN;
 use rustix::io::Errno;
+use snell_sockopt::TCP_FASTOPEN;
 use tokio::net::TcpSocket;
 
 use super::PlatformError;
-use super::sockopt::set_tcp_int;
+use snell_sockopt::set_tcp_int;
 
 /// macOS uses one option for both sides of a connection.
 pub(crate) fn set_tcp_fastopen_listener(socket: &TcpSocket) -> Result<(), PlatformError> {
@@ -14,7 +14,7 @@ pub(crate) use set_tcp_fastopen_listener as set_tcp_fastopen_connect;
 
 #[cfg(test)]
 pub(crate) fn read_tcp_fastopen_listener(socket: &TcpSocket) -> Result<i32, PlatformError> {
-    super::sockopt::get_tcp_int(socket, TCP_FASTOPEN).map_err(tfo_error)
+    snell_sockopt::get_tcp_int(socket, TCP_FASTOPEN).map_err(tfo_error)
 }
 
 #[cfg(test)]

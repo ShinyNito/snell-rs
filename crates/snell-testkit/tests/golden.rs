@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::PathBuf;
 
 use snell_protocol::{
@@ -7,16 +8,30 @@ use snell_protocol::{
     decode_udp_response, decode_udp_setup_prefix, encode_connect_request, encode_reject,
     encode_tunnel_reply, encode_udp_request, encode_udp_response, encode_udp_setup,
 };
-use snell_testkit::{load_golden_dir, seal_records};
+use snell_testkit::seal_records;
 
 fn fixture(name: &str) -> Vec<u8> {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden");
-    load_golden_dir(dir)
-        .unwrap()
-        .into_iter()
-        .find(|fixture| fixture.name == name)
-        .map(|fixture| fixture.bytes)
-        .unwrap_or_else(|| panic!("missing fixture {name}"))
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/golden")
+        .join(format!("{name}.hex"));
+    let raw = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+    let hex: String = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .flat_map(str::split_whitespace)
+        .collect();
+    let (pairs, []) = hex.as_bytes().as_chunks::<2>() else {
+        panic!("odd hex length in {}", path.display());
+    };
+    pairs
+        .iter()
+        .map(|pair| {
+            let s = std::str::from_utf8(pair).expect("ascii hex");
+            u8::from_str_radix(s, 16).expect("valid hex byte")
+        })
+        .collect()
 }
 
 fn psk() -> Psk {

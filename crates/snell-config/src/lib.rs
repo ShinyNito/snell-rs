@@ -143,44 +143,41 @@ fn parse_tcp_brutal(section: &Section) -> Result<Option<TcpBrutal>, ConfigError>
     if !optional_bool(SERVER_SECTION, section, "tcp_brutal")?.unwrap_or(false) {
         return Ok(None);
     }
-    let send_mbps = parse_u32(
-        SERVER_SECTION,
+    let send_mbps = parse_u32_range(
+        section,
         "tcp_brutal_send_mbps",
-        required(SERVER_SECTION, section, "tcp_brutal_send_mbps")?,
+        1..=TCP_BRUTAL_SEND_MBPS_MAX,
     )?;
-    if send_mbps == 0 || send_mbps > TCP_BRUTAL_SEND_MBPS_MAX {
-        return Err(ConfigError::Invalid {
-            section: SERVER_SECTION,
-            key: "tcp_brutal_send_mbps",
-            msg: format!("expected 1..={TCP_BRUTAL_SEND_MBPS_MAX}, got `{send_mbps}`"),
-        });
-    }
-    let cwnd_gain = parse_u32(
-        SERVER_SECTION,
+    let cwnd_gain = parse_u32_range(
+        section,
         "tcp_brutal_cwnd_gain",
-        required(SERVER_SECTION, section, "tcp_brutal_cwnd_gain")?,
+        TCP_BRUTAL_CWND_GAIN_MIN..=TCP_BRUTAL_CWND_GAIN_MAX,
     )?;
-    if !(TCP_BRUTAL_CWND_GAIN_MIN..=TCP_BRUTAL_CWND_GAIN_MAX).contains(&cwnd_gain) {
-        return Err(ConfigError::Invalid {
-            section: SERVER_SECTION,
-            key: "tcp_brutal_cwnd_gain",
-            msg: format!(
-                "expected {TCP_BRUTAL_CWND_GAIN_MIN}..={TCP_BRUTAL_CWND_GAIN_MAX}, got `{cwnd_gain}`"
-            ),
-        });
-    }
     Ok(Some(TcpBrutal {
         send_mbps,
         cwnd_gain,
     }))
 }
 
-fn parse_u32(section: &'static str, key: &'static str, value: &str) -> Result<u32, ConfigError> {
-    value.parse().map_err(|_| ConfigError::Invalid {
-        section,
+fn parse_u32_range(
+    section: &Section,
+    key: &'static str,
+    range: std::ops::RangeInclusive<u32>,
+) -> Result<u32, ConfigError> {
+    let raw = required(SERVER_SECTION, section, key)?;
+    let val: u32 = raw.parse().map_err(|_| ConfigError::Invalid {
+        section: SERVER_SECTION,
         key,
-        msg: format!("expected a u32, got `{value}`"),
-    })
+        msg: format!("expected a u32, got `{raw}`"),
+    })?;
+    if !range.contains(&val) {
+        return Err(ConfigError::Invalid {
+            section: SERVER_SECTION,
+            key,
+            msg: format!("expected {}..={}, got `{val}`", range.start(), range.end()),
+        });
+    }
+    Ok(val)
 }
 
 pub fn parse_client_version(value: &str) -> Result<ProtocolFlavor, ConfigError> {
@@ -505,18 +502,6 @@ mod tests {
     }
 
     #[test]
-    fn unknown_keys_are_ignored() {
-        ClientConfig::parse(&format!(
-            "[snell-client]\nlisten = 127.0.0.1:1080\nserver = 127.0.0.1:8388\npsk = {PSK}\nversion = v4\nobfs = http\n"
-        ))
-        .unwrap();
-        ServerConfig::parse(&format!(
-            "[snell-server]\nlisten = 127.0.0.1:8388\npsk = {PSK}\ntcp_fast_open = true\n"
-        ))
-        .unwrap();
-    }
-
-    #[test]
     fn workspace_examples_parse() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
         ClientConfig::load(root.join("client.ini")).unwrap();
@@ -524,5 +509,93 @@ mod tests {
         ServerConfig::load(root.join("server.ini")).unwrap();
         ServerConfig::load(root.join("server-socks5.ini")).unwrap();
         ServerConfig::load(root.join("server-tcp-brutal.ini")).unwrap();
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn arb_unknown_key() -> impl Strategy<Value = String> {
+            prop::collection::vec(
+                prop::sample::select((b'a'..=b'z').collect::<Vec<_>>()),
+                1..=16,
+            )
+            .prop_map(|bytes| format!("extra_{}", String::from_utf8(bytes).unwrap()))
+        }
+
+        fn arb_ini_value() -> impl Strategy<Value = String> {
+            prop::collection::vec(
+                prop::sample::select(b"abcdefghijklmnopqrstuvwxyz0123456789-_.:/".to_vec()),
+                1..=24,
+            )
+            .prop_map(|bytes| String::from_utf8(bytes).unwrap())
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            /// Bug #6 (`3da2586`): arbitrary extra unknown keys in client/server
+            /// INI files are ignored without altering the parsed configuration.
+            #[test]
+            fn extra_unknown_keys_do_not_change_parsed_config(
+                extras in prop::collection::btree_map(arb_unknown_key(), arb_ini_value(), 1..=8),
+            ) {
+                let base_client = format!(
+                    "[snell-client]\nlisten = 127.0.0.1:1080\nserver = 127.0.0.1:8388\npsk = {PSK}\nversion = v4\n"
+                );
+                let mut extra_client = base_client.clone();
+                for (k, v) in &extras {
+                    extra_client.push_str(&format!("{k} = {v}\n"));
+                }
+                let parsed_extra = ClientConfig::parse(&extra_client).unwrap();
+                let parsed_base = ClientConfig::parse(&base_client).unwrap();
+                prop_assert_eq!(parsed_extra.listen, parsed_base.listen);
+                prop_assert_eq!(parsed_extra.server, parsed_base.server);
+                prop_assert_eq!(parsed_extra.psk.as_bytes(), parsed_base.psk.as_bytes());
+                prop_assert_eq!(parsed_extra.version, parsed_base.version);
+                prop_assert_eq!(parsed_extra.reuse, parsed_base.reuse);
+
+                let base_server = format!(
+                    "[snell-server]\nlisten = 127.0.0.1:8388\npsk = {PSK}\nversion = 6\n"
+                );
+                let mut extra_server = base_server.clone();
+                for (k, v) in &extras {
+                    extra_server.push_str(&format!("{k} = {v}\n"));
+                }
+                let parsed_extra = ServerConfig::parse(&extra_server).unwrap();
+                let parsed_base = ServerConfig::parse(&base_server).unwrap();
+                prop_assert_eq!(parsed_extra.listen, parsed_base.listen);
+                prop_assert_eq!(parsed_extra.psk.as_bytes(), parsed_base.psk.as_bytes());
+                prop_assert_eq!(parsed_extra.selection, parsed_base.selection);
+                prop_assert_eq!(parsed_extra.outbound, parsed_base.outbound);
+                prop_assert_eq!(parsed_extra.tcp_brutal, parsed_base.tcp_brutal);
+            }
+
+            /// Bug #6 (`3da2586`): disabled `tcp_brutal` ignores arbitrary brutal
+            /// parameters; enabled `tcp_brutal` enforces exact numeric bounds.
+            #[test]
+            fn tcp_brutal_config_bounds_and_disabled_ignore(
+                send_mbps in prop_oneof![1u32..=100_000, any::<u32>()],
+                cwnd_gain in prop_oneof![5u32..=80, any::<u32>()],
+                disabled_val in arb_ini_value(),
+            ) {
+                let disabled = format!(
+                    "[snell-server]\nlisten = 127.0.0.1:8388\npsk = {PSK}\ntcp_brutal = false\ntcp_brutal_send_mbps = {disabled_val}\ntcp_brutal_cwnd_gain = {disabled_val}\n"
+                );
+                prop_assert_eq!(ServerConfig::parse(&disabled).unwrap().tcp_brutal, None);
+
+                let enabled = format!(
+                    "[snell-server]\nlisten = 127.0.0.1:8388\npsk = {PSK}\ntcp_brutal = true\ntcp_brutal_send_mbps = {send_mbps}\ntcp_brutal_cwnd_gain = {cwnd_gain}\n"
+                );
+                let valid = (1..=100_000).contains(&send_mbps) && (5..=80).contains(&cwnd_gain);
+                match ServerConfig::parse(&enabled) {
+                    Ok(cfg) => {
+                        prop_assert!(valid);
+                        prop_assert_eq!(cfg.tcp_brutal, Some(TcpBrutal { send_mbps, cwnd_gain }));
+                    }
+                    Err(_) => prop_assert!(!valid),
+                }
+            }
+        }
     }
 }

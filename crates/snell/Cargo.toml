@@ -26,14 +26,6 @@ mimalloc = { workspace = true, optional = true }
 snell-config = { path = "../snell-config", version = "0.2.3" }
 snell-runtime = { path = "../snell-runtime", version = "0.2.3" }
 tracing-subscriber.workspace = true
-tokio = { workspace = true, features = [
-  "io-util",
-  "macros",
-  "net",
-  "rt-multi-thread",
-  "signal",
-  "time",
-] }
 
 [dev-dependencies]
 snell-testkit = { path = "../snell-testkit", version = "0.2.3" }

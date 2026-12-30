@@ -12,3 +12,6 @@ description = "Raw-to-validated Snell configuration"
 snell-protocol = { path = "../snell-protocol", version = "0.2.3" }
 snell-runtime = { path = "../snell-runtime", version = "0.2.3" }
 thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

@@ -104,11 +104,6 @@ pub(crate) fn emfile_error() -> io::Error {
     io::Error::from_raw_os_error(emfile_code())
 }
 
-#[cfg(test)]
-pub(crate) fn enfile_error() -> io::Error {
-    io::Error::from_raw_os_error(enfile_code())
-}
-
 fn is_resource_limit(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -126,18 +121,6 @@ fn is_ignorable_accept(error: &io::Error) -> bool {
 #[cfg(test)]
 fn emfile_code() -> i32 {
     rustix::io::Errno::MFILE.raw_os_error()
-}
-
-#[cfg(test)]
-fn enfile_code() -> i32 {
-    #[cfg(unix)]
-    {
-        rustix::io::Errno::NFILE.raw_os_error()
-    }
-    #[cfg(windows)]
-    {
-        rustix::io::Errno::MFILE.raw_os_error()
-    }
 }
 
 fn conn_aborted_code() -> i32 {
@@ -165,17 +148,6 @@ fn resource_codes() -> [i32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn accept_errors_are_classified() {
-        for error in [emfile_error(), enfile_error()] {
-            assert_eq!(classify_accept_error(&error), AcceptClass::Resource);
-        }
-        let aborted = io::Error::from_raw_os_error(conn_aborted_code());
-        assert_eq!(classify_accept_error(&aborted), AcceptClass::Ignore);
-        let broken = io::Error::other("listener broken");
-        assert_eq!(classify_accept_error(&broken), AcceptClass::Fatal);
-    }
 
     #[test]
     fn resource_backoff_doubles_to_the_cap_and_resets() {

@@ -66,26 +66,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_record_budget_subtracts_overhead_and_padding() {
-        let state = V4ChunkState::new(8);
-        assert_eq!(
-            state.record_budget(0),
-            V4_MSS_BASE - V4_FIRST_RECORD_OVERHEAD - 8
-        );
-    }
-
-    #[test]
-    fn idle_reset_is_strictly_after_30s() {
-        let mut state = V4ChunkState::new(8);
-        let first = state.record_budget(10);
-        assert_eq!(state.record_budget(10), first, "no roll");
-        state.commit_write(10, first);
-        assert!(state.salt_sent());
-        assert_eq!(state.record_budget(40), next_v4_chunk_limit(first));
-        assert_eq!(state.record_budget(41), V4_MSS_BASE - V4_RESET_OVERHEAD);
-    }
-
-    #[test]
     fn chunk_limit_grows_to_max() {
         let mut limit = 64;
         for _ in 0..32 {

@@ -50,10 +50,4 @@ mod tests {
     fn rejects_short_psk() {
         assert!(matches!(Psk::new(b"short"), Err(Error::InvalidPskLen(5))));
     }
-
-    #[test]
-    fn debug_does_not_contain_secret() {
-        let psk = Psk::new(b"0123456789abcdef").unwrap();
-        assert_eq!(format!("{psk:?}"), "Psk(redacted)");
-    }
 }

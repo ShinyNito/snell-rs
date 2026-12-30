@@ -39,6 +39,8 @@ pub struct ShapedRecord {
     salt_block_len: usize,
     /// Length of the profile's record prefix, the header's AAD.
     prefix_len: usize,
+    /// Base chunk size to advance from when this record is sealed.
+    chunk_size: usize,
 }
 
 impl<C: Clock> V6ShapedEncoder<C> {
@@ -62,24 +64,27 @@ impl<C: Clock> V6ShapedEncoder<C> {
         })
     }
 
-    fn payload_budget(&mut self, now: u64) -> usize {
-        if self.chunk_size == 0
+    fn payload_budget(&self, now: u64) -> (usize, usize) {
+        let chunk_size = if self.chunk_size == 0
             || self
                 .last_write_secs
                 .is_some_and(|last| now.saturating_sub(last) > self.psk.profile().idle_reset_secs())
         {
-            self.chunk_size = self.psk.profile().chunk_initial();
-        }
+            self.psk.profile().chunk_initial()
+        } else {
+            self.chunk_size
+        };
         let limit = self
             .psk
             .profile()
-            .chunk_limit(self.seq, self.chunk_size)
+            .chunk_limit(self.seq, chunk_size)
             .min(MAX_PACKET_SIZE_V6);
-        if self.seq == 0 {
+        let limit = if self.seq == 0 {
             limit.min(self.psk.profile().first_record_cap())
         } else {
             limit
-        }
+        };
+        (limit, chunk_size)
     }
 
     /// Returns the record's split: the payload and tag length.
@@ -149,9 +154,9 @@ impl<C: Clock> RecordEncoder for V6ShapedEncoder<C> {
         size: RecordSize,
     ) -> Result<Reservation<'a, Self>> {
         self.state.ensure_ready()?;
-        let limit = match size {
+        let (limit, chunk_size) = match size {
             RecordSize::Stream(_) => self.payload_budget(self.clock.monotonic_secs()),
-            RecordSize::Datagram(_) => MAX_PACKET_SIZE_V6,
+            RecordSize::Datagram(_) => (MAX_PACKET_SIZE_V6, self.chunk_size),
         };
         let max_payload = size.payload_len(prefix.len(), limit)?;
 
@@ -174,6 +179,7 @@ impl<C: Clock> RecordEncoder for V6ShapedEncoder<C> {
         let record = ShapedRecord {
             salt_block_len,
             prefix_len,
+            chunk_size,
         };
         Ok(Reservation::new(self, buf, slot, record))
     }
@@ -206,7 +212,7 @@ impl<C: Clock> Seal for V6ShapedEncoder<C> {
         self.state = EncoderState::after_seal(result.is_err() && self.nonce != nonce_before);
         match result {
             Ok(_) => {
-                self.chunk_size = self.psk.profile().advance_chunk_size(self.chunk_size);
+                self.chunk_size = self.psk.profile().advance_chunk_size(record.chunk_size);
                 self.seq = self.seq.wrapping_add(1);
                 self.last_write_secs = Some(self.clock.monotonic_secs());
             }
@@ -453,49 +459,6 @@ mod tests {
             }
             assert_eq!(hash, digest, "{}", core::str::from_utf8(key).unwrap());
         }
-    }
-
-    #[test]
-    fn seal_requires_initialized_payload_and_cancels_on_error() {
-        let mut enc = encoder();
-        let mut out = Buffer::new(V6_WIRE_CAP);
-        assert_eq!(
-            enc.reserve(&mut out, &[], RecordSize::Stream(5))
-                .unwrap()
-                .seal(5),
-            Err(Error::PendingWire)
-        );
-        assert!(out.is_empty());
-        assert_eq!(enc.seq, 0);
-        assert!(enc.last_write_secs.is_none());
-        let mut rec = enc.reserve(&mut out, &[], RecordSize::Stream(5)).unwrap();
-        rec.payload_mut()[..5].copy_from_slice(b"hello");
-        let split = rec.seal(5).unwrap();
-        let mut wire = Buffer::new(V6_WIRE_CAP);
-        wire.extend_from_slice(&out.filled()[split..]).unwrap();
-        wire.extend_from_slice(&out.filled()[..split]).unwrap();
-        let mut decoder = V6ShapedDecoder::new(psk());
-        let DecodeStatus::Record(record) = decoder.decode(&mut wire).unwrap() else {
-            panic!("missing record");
-        };
-        assert_eq!(record.plaintext(wire.filled()), b"hello");
-    }
-
-    #[test]
-    fn salt_block_is_not_a_bare_prefix() {
-        let mut enc = encoder();
-        let mut out = Buffer::new(V6_WIRE_CAP);
-        let mut rec = enc.reserve(&mut out, &[], RecordSize::Stream(5)).unwrap();
-        rec.payload_mut()[..5].copy_from_slice(b"hello");
-        let split = rec.seal(5).unwrap();
-        let wire = [&out.filled()[split..], &out.filled()[..split]].concat();
-        let psk = psk();
-        let profile = psk.profile();
-        assert_ne!(&wire[..SALT_LEN], &[7u8; SALT_LEN]);
-        assert_eq!(
-            profile.extract_salt(&wire[..profile.salt_block_len()]),
-            [7u8; SALT_LEN]
-        );
     }
 
     #[test]

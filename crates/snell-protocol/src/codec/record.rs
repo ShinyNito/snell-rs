@@ -122,10 +122,12 @@ impl Pending {
     }
 
     pub(crate) fn consume(&mut self, buf: &mut Buffer, record: &DecodedRecord) -> Result<()> {
-        self.0 = self
+        let next = self
             .0
             .checked_sub(record.consumed)
             .ok_or(Error::PlaintextNotDrained)?;
-        buf.consume(record.consumed)
+        buf.consume(record.consumed)?;
+        self.0 = next;
+        Ok(())
     }
 }

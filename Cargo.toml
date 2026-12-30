@@ -21,15 +21,15 @@ publish = false
 [workspace.dependencies]
 anyhow = "1"
 argon2 = "0.5.3"
+aws-lc-rs = { version = "1", default-features = false, features = [
+  "aws-lc-sys",
+  "prebuilt-nasm",
+] }
 bytes = "1"
 blake2 = "0.10.6"
 clap = { version = "4", features = ["derive"] }
-hickory-resolver = { version = "0.26.3", default-features = false, features = [
-  "tokio",
-  "system-config",
-] }
 mimalloc = { version = "0.1.52", default-features = false }
-ring = "0.17"
+proptest = { version = "1", default-features = false, features = ["std"] }
 rustix = { version = "0.38", default-features = false, features = ["net", "std"] }
 thiserror = "2"
 tokio = { version = "1.53.3", default-features = false }

@@ -2,42 +2,38 @@
 //! and relays CONNECT and UDP through the configured outbound.
 
 mod auto;
+#[cfg(not(test))]
 mod outbound;
+#[cfg(test)]
+pub(crate) mod outbound;
 mod udp;
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use asyncband::semaphore::OwnedSemaphorePermit;
 use snell_protocol::{
-    Address, Error as ProtocolError, ProtocolFlavor, ProtocolSelection, Psk, RecordDecoder,
-    RecordEncoder, V4Decoder, V4Encoder, V6ShapedDecoder, V6ShapedEncoder, V6UnshapedDecoder,
-    V6UnshapedEncoder,
+    Address, Buffer, ProtocolFlavor, ProtocolSelection, Psk, V4Decoder, V4Encoder, V6_WIRE_CAP,
+    V6ShapedDecoder, V6ShapedEncoder, V6UnshapedDecoder, V6UnshapedEncoder,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tracing::{Instrument, debug, info, warn};
+use tracing::{info, warn};
 
-use crate::bind_listener;
-use crate::buffer::{BufferPool, PooledBuffer};
-use crate::codec::with_codec;
+use crate::codec::Codec;
 use crate::error::SessionError;
 use crate::kdf::KdfLimiter;
-use crate::platform::{self, AcceptLoop, TcpBrutal, prepare_session_stream};
+use crate::platform::{self, TcpBrutal, prepare_session_stream};
 use crate::replay::ReplayCache;
-use crate::session::{
-    ServerFirst, read_server_connect, relay, wait_reuse_idle, with_handshake_timeout, write_reject,
-    write_tunnel,
-};
+use crate::session::{ServerFirst, SnellConn, read_request, with_handshake_timeout};
 use crate::udp::UdpOptions;
+use crate::worker::{Endpoint, serve_on};
 use auto::detect_protocol;
 pub use outbound::Outbound;
 use udp::run_server_udp;
 
 // Admission applies only until the first request has authenticated.
-const SERVER_MAX_HANDSHAKES: usize = 512;
+pub(crate) const SERVER_MAX_HANDSHAKES: usize = 512;
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -46,18 +42,7 @@ pub struct ServerConfig {
     pub selection: ProtocolSelection,
     pub outbound: Outbound,
     pub udp: UdpOptions,
-    pub buffers: Arc<BufferPool>,
     pub tcp_brutal: Option<TcpBrutal>,
-}
-
-pub async fn run_server(config: ServerConfig) -> Result<(), SessionError> {
-    let listener = bind_listener(config.listen).inspect_err(|error| {
-        tracing::error!(error = %error, listen = %config.listen, "bind failed");
-    })?;
-    serve_server(listener, config, async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await
 }
 
 pub async fn serve_server(
@@ -65,46 +50,7 @@ pub async fn serve_server(
     config: ServerConfig,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), SessionError> {
-    tokio::pin!(shutdown);
-    let config = Arc::new(config);
-    let kdf = Arc::new(KdfLimiter::new());
-    let replay = Arc::new(ReplayCache::new());
-    let mut accept = AcceptLoop::new(&listener);
-    let handshakes = Arc::new(Semaphore::new(SERVER_MAX_HANDSHAKES));
-    let session_ids = AtomicU64::new(1);
-    info!(listen = %listener.local_addr()?, "server started");
-    loop {
-        tokio::select! {
-            _ = &mut shutdown => {
-                info!("server shutting down");
-                return Ok(());
-            }
-            accepted = accept.next() => {
-                let (stream, peer) = accepted?;
-                let Ok(handshake) = Arc::clone(&handshakes).try_acquire_owned() else {
-                    drop(stream);
-                    continue;
-                };
-                let config = Arc::clone(&config);
-                let kdf = Arc::clone(&kdf);
-                let replay = Arc::clone(&replay);
-                let id = session_ids.fetch_add(1, Ordering::Relaxed);
-                let span = tracing::info_span!("session", id, peer = %peer);
-                tokio::spawn(async move {
-                    debug!("accepted");
-                    match handle_server(stream, &config, &kdf, &replay, handshake).await {
-                        Ok(()) => debug!("session finished"),
-                        Err(error) if error.is_peer_closed() => {
-                            debug!(error = %error, "session closed by peer");
-                        }
-                        Err(error) => {
-                            warn!(error = %error, "session terminated with unexpected error");
-                        }
-                    }
-                }.instrument(span));
-            }
-        }
-    }
+    serve_on(listener, Endpoint::Server(config), shutdown).await
 }
 
 pub(crate) async fn handle_server(
@@ -120,114 +66,68 @@ pub(crate) async fn handle_server(
     {
         warn!(error = %error, "tcp_brutal unavailable; continuing without it");
     }
-    match config.selection {
-        ProtocolSelection::Exact(ProtocolFlavor::V4 | ProtocolFlavor::V5) => {
-            let session = ExactSession {
-                make_decoder: V4Decoder::new,
-                make_encoder: V4Encoder::os,
-                replay: None,
-            };
-            session.run(snell, config, kdf, handshake).await
-        }
-        ProtocolSelection::Exact(ProtocolFlavor::V6Shaped) => {
-            let session = ExactSession {
-                make_decoder: V6ShapedDecoder::new,
-                make_encoder: V6ShapedEncoder::os,
-                replay: Some(replay),
-            };
-            session.run(snell, config, kdf, handshake).await
-        }
-        ProtocolSelection::Exact(ProtocolFlavor::V6Unshaped) => {
-            let session = ExactSession {
-                make_decoder: V6UnshapedDecoder::new,
-                make_encoder: V6UnshapedEncoder::os,
-                replay: Some(replay),
-            };
-            session.run(snell, config, kdf, handshake).await
-        }
-        ProtocolSelection::Auto => auto_session(snell, config, kdf, replay, handshake).await,
-    }
+    // Detection and key derivation are transient and larger than relay state.
+    let (mut conn, first) = Box::pin(authenticate(snell, config, kdf, replay)).await?;
+    drop(handshake);
+    server_session(&mut conn, config, kdf, first).await
 }
 
-async fn auto_session(
-    mut snell: TcpStream,
+async fn authenticate(
+    mut stream: TcpStream,
     config: &ServerConfig,
     kdf: &KdfLimiter,
     replay: &ReplayCache,
-    handshake: OwnedSemaphorePermit,
-) -> Result<(), SessionError> {
-    // Boxed: detection state is large and needed only until the first request
-    // authenticates, not for the session's lifetime.
-    let detect = detect_protocol(&mut snell, &config.psk, kdf, replay, &config.buffers);
-    let (mut codec, mut recv, first) = Box::pin(detect).await?;
-    drop(handshake);
-    with_codec!(&mut codec, |encoder, decoder| {
-        server_session(&mut snell, encoder, decoder, config, kdf, &mut recv, first).await
-    })
-}
-
-/// One exact flavor: how to build its codec, and whether salts are replay-checked.
-struct ExactSession<'a, D, E> {
-    make_decoder: fn(Psk) -> D,
-    make_encoder: fn(&Psk) -> Result<E, ProtocolError>,
-    replay: Option<&'a ReplayCache>,
-}
-
-impl<D: RecordDecoder, E: RecordEncoder + Send + 'static> ExactSession<'_, D, E> {
-    /// Authenticate the first request, then derive the response key, under
-    /// one deadline. The codec is built here rather than passed in, so the
-    /// future holds a single copy of it.
-    ///
-    /// Transient steps are boxed here and in `server_session`: their state
-    /// is larger than the relay's, and unboxed it would size every
-    /// connection's task for its whole lifetime.
-    async fn run(
-        self,
-        mut snell: TcpStream,
-        config: &ServerConfig,
-        kdf: &KdfLimiter,
-        handshake: OwnedSemaphorePermit,
-    ) -> Result<(), SessionError> {
-        let mut decoder = (self.make_decoder)(config.psk.clone());
-        let mut recv = config.buffers.get(snell_protocol::V6_WIRE_CAP);
-        let (first, mut encoder) = Box::pin(with_handshake_timeout(async {
-            let first = read_server_connect(
-                &mut decoder,
-                &mut recv,
-                &mut snell,
-                kdf,
-                &config.psk,
-                self.replay,
-            )
-            .await?;
-            let encoder = kdf.derive(&config.psk, self.make_encoder).await?;
-            Ok((first, encoder))
-        }))
-        .await?;
-        drop(handshake);
-        let (encoder, decoder) = (&mut encoder, &mut decoder);
-        server_session(&mut snell, encoder, decoder, config, kdf, &mut recv, first).await
+) -> Result<(SnellConn, ServerFirst), SessionError> {
+    let psk = &config.psk;
+    let ProtocolSelection::Exact(flavor) = config.selection else {
+        return detect_protocol(stream, psk, kdf, replay).await;
+    };
+    let mut recv = Buffer::empty(V6_WIRE_CAP);
+    // Defer response key derivation until the peer authenticates.
+    macro_rules! exact {
+        ($variant:ident, $decoder:ty, $encoder:ty, $cache:expr) => {{
+            let mut decoder = <$decoder>::new(psk.clone());
+            let first =
+                read_request(&mut decoder, &mut recv, &mut stream, kdf, psk, $cache).await?;
+            let encoder = kdf.derive(psk, <$encoder>::os).await?;
+            (Codec::$variant { encoder, decoder }, first)
+        }};
     }
+    with_handshake_timeout(async {
+        let (codec, first) = match flavor {
+            ProtocolFlavor::V4 | ProtocolFlavor::V5 => exact!(V4, V4Decoder, V4Encoder, None),
+            ProtocolFlavor::V6Shaped => {
+                exact!(V6Shaped, V6ShapedDecoder, V6ShapedEncoder, Some(replay))
+            }
+            ProtocolFlavor::V6Unshaped => exact!(
+                V6Unshaped,
+                V6UnshapedDecoder,
+                V6UnshapedEncoder,
+                Some(replay)
+            ),
+        };
+        Ok((SnellConn::new(stream, codec, recv), first))
+    })
+    .await
 }
 
-/// Serve requests on an authenticated session: UDP, or CONNECTs until the
-/// client stops reusing the connection.
-async fn server_session<E: RecordEncoder, D: RecordDecoder>(
-    snell: &mut TcpStream,
-    encoder: &mut E,
-    decoder: &mut D,
+async fn server_session(
+    snell: &mut SnellConn,
     config: &ServerConfig,
     kdf: &KdfLimiter,
-    recv: &mut PooledBuffer,
     mut command: ServerFirst,
 ) -> Result<(), SessionError> {
     let mut reused = false;
     loop {
-        let (request, leftover) = match command {
-            ServerFirst::Connect { request, leftover } => (request, leftover),
+        let (request, leftover, early_eof) = match command {
+            ServerFirst::Connect {
+                request,
+                leftover,
+                early_eof,
+            } => (request, leftover, early_eof),
             ServerFirst::Udp => {
                 // Boxed: only UDP sessions pay for UDP relay state.
-                let udp = run_server_udp(snell, encoder, decoder, config, kdf, recv);
+                let udp = run_server_udp(snell, config);
                 return Box::pin(udp).await;
             }
         };
@@ -237,20 +137,18 @@ async fn server_session<E: RecordEncoder, D: RecordDecoder>(
         // their space.
         let open = open_remote(
             snell,
-            encoder,
             config,
             request.destination,
             leftover,
+            early_eof,
             reused,
         );
         let mut remote = Box::pin(open).await?;
-        relay(snell, &mut remote, encoder, decoder, recv, reuse).await?;
-        if !reuse || decoder.has_unconsumed_plaintext() {
+        snell.relay_with(&mut remote, reuse, early_eof).await?;
+        if !reuse || !snell.wait_reuse_idle().await? {
             return Ok(());
         }
-        recv.release_empty();
-        wait_reuse_idle(snell, recv).await?;
-        let next = read_server_connect(decoder, recv, snell, kdf, &config.psk, None);
+        let next = snell.read_server_connect(kdf, &config.psk);
         command = Box::pin(with_handshake_timeout(next)).await?;
         reused = true;
     }
@@ -258,24 +156,23 @@ async fn server_session<E: RecordEncoder, D: RecordDecoder>(
 
 /// Dial `destination` and answer the client, then pass on the stream bytes
 /// that arrived with the request.
-async fn open_remote<E: RecordEncoder>(
-    snell: &mut TcpStream,
-    encoder: &mut E,
+async fn open_remote(
+    snell: &mut SnellConn,
     config: &ServerConfig,
     destination: Address,
     early_payload: Vec<u8>,
+    early_eof: bool,
     reused: bool,
 ) -> Result<TcpStream, SessionError> {
-    let buffers = &config.buffers;
     let open = with_handshake_timeout(async {
         let remote = config.outbound.connect(&destination).await?;
-        write_tunnel(encoder, buffers, snell).await?;
+        snell.write_tunnel_reply().await?;
         Ok(remote)
     });
     let mut remote = match open.await {
         Ok(remote) => remote,
         Err(error) => {
-            let _ = write_reject(encoder, buffers, snell, &error.to_string()).await;
+            let _ = snell.write_reject(&error.to_string()).await;
             return Err(error);
         }
     };
@@ -287,12 +184,17 @@ async fn open_remote<E: RecordEncoder>(
     if !early_payload.is_empty() {
         remote.write_all(&early_payload).await?;
     }
+    if early_eof {
+        remote.shutdown().await?;
+    }
     Ok(remote)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use asyncband::semaphore::Semaphore;
+    use std::sync::Arc;
     use std::task::{Context, Waker};
 
     #[tokio::test]
@@ -310,18 +212,12 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let kdf = Arc::new(KdfLimiter::new());
             let _blocked = kdf.block_for_test();
-            let buffers = Arc::new(BufferPool::default());
-            for _ in 0..4 {
-                let mut buffer = buffers.get(snell_protocol::V6_WIRE_CAP);
-                buffer.ensure(4096).unwrap();
-            }
             let config = ServerConfig {
                 listen: listener.local_addr().unwrap(),
                 psk: Psk::new(b"0123456789abcdef").unwrap(),
                 selection,
                 outbound: Outbound::Direct,
-                udp: UdpOptions::new().unwrap(),
-                buffers: buffers.clone(),
+                udp: UdpOptions::default(),
                 tcp_brutal: None,
             };
             let handshakes = Arc::new(Semaphore::new(1));
@@ -331,7 +227,7 @@ mod tests {
                 &config,
                 &kdf,
                 &replay,
-                handshakes.clone().try_acquire_owned().unwrap(),
+                handshakes.clone().try_acquire_owned(1).unwrap(),
             ));
             assert!(
                 session
@@ -344,7 +240,6 @@ mod tests {
                 0,
                 "{selection:?}: no response KDF before request"
             );
-            assert_eq!(buffers.leased_bytes(), 0);
             assert_eq!(handshakes.available_permits(), 0);
             drop(session);
             assert_eq!(handshakes.available_permits(), 1);
@@ -353,51 +248,44 @@ mod tests {
 
     #[tokio::test]
     async fn authenticated_relay_releases_handshake_permit() {
-        use crate::session::{read_server_tunnel, write_connect};
         for selection in [
             ProtocolSelection::Exact(ProtocolFlavor::V4),
             ProtocolSelection::Auto,
         ] {
             let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+            let peer = TcpStream::connect(listener.local_addr().unwrap())
                 .await
                 .unwrap();
             let (stream, _) = listener.accept().await.unwrap();
             let psk = Psk::new(b"0123456789abcdef").unwrap();
-            let buffers = Arc::new(BufferPool::default());
             let handshakes = Arc::new(Semaphore::new(1));
             let config = ServerConfig {
                 listen: listener.local_addr().unwrap(),
                 psk: psk.clone(),
                 selection,
                 outbound: Outbound::Direct,
-                udp: UdpOptions::new().unwrap(),
-                buffers: buffers.clone(),
+                udp: UdpOptions::default(),
                 tcp_brutal: None,
             };
-            let handshake = handshakes.clone().try_acquire_owned().unwrap();
+            let handshake = handshakes.clone().try_acquire_owned(1).unwrap();
             let task = tokio::spawn(async move {
                 let (kdf, replay) = (KdfLimiter::new(), ReplayCache::new());
                 handle_server(stream, &config, &kdf, &replay, handshake).await
             });
-            let mut encoder = V4Encoder::os(&psk).unwrap();
-            let mut decoder = V4Decoder::new(psk.clone());
-            let client_buffers = Arc::new(BufferPool::default());
-            let mut recv = client_buffers.get(snell_protocol::V6_WIRE_CAP);
+            let mut conn = SnellConn::new(
+                peer,
+                Codec::V4 {
+                    encoder: V4Encoder::os(&psk).unwrap(),
+                    decoder: V4Decoder::new(psk.clone()),
+                },
+                Buffer::empty(V6_WIRE_CAP),
+            );
             let target = snell_protocol::Address::from(upstream.local_addr().unwrap());
-            write_connect(
-                &mut encoder,
-                &client_buffers,
-                &mut peer,
-                target.as_view(),
-                false,
-            )
-            .await
-            .unwrap();
+            conn.write_connect(target.as_view(), false).await.unwrap();
             tokio::time::timeout(
                 std::time::Duration::from_secs(3),
-                read_server_tunnel(&mut decoder, &mut recv, &mut peer, &KdfLimiter::new(), &psk),
+                conn.read_server_reply(&KdfLimiter::new(), &psk),
             )
             .await
             .unwrap()
@@ -406,7 +294,6 @@ mod tests {
             assert_eq!(handshakes.available_permits(), 1);
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
-            assert_eq!(buffers.leased_bytes(), 0);
         }
     }
 }

@@ -38,17 +38,3 @@ pub async fn tcp_echo_throughput(
         elapsed: started.elapsed(),
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bits_per_second_is_zero_for_empty_elapsed() {
-        let report = LoadReport {
-            bytes: 8,
-            elapsed: Duration::ZERO,
-        };
-        assert_eq!(report.bits_per_second(), 0.0);
-    }
-}

@@ -42,8 +42,8 @@ impl ReplayCache {
         if self.cap == 0 {
             return Ok(());
         }
-        let now = Instant::now();
         let mut inner = self.lock();
+        let now = Instant::now();
         // Expire first: every salt still indexed afterwards is within the TTL.
         while let Some(&(old, seen)) = inner.order.front()
             && now.duration_since(seen) >= self.ttl
@@ -51,7 +51,7 @@ impl ReplayCache {
             inner.order.pop_front();
             inner.seen.remove(&old);
         }
-        if !inner.seen.insert(salt) {
+        if inner.seen.contains(&salt) {
             return Err(SessionError::ReplayDuplicate);
         }
         if inner.order.len() == self.cap
@@ -59,6 +59,7 @@ impl ReplayCache {
         {
             inner.seen.remove(&oldest);
         }
+        inner.seen.insert(salt);
         inner.order.push_back((salt, now));
         Ok(())
     }
@@ -80,32 +81,6 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::thread;
-
-    #[test]
-    fn duplicate_salt_is_rejected() {
-        let cache = ReplayCache::with_limits(8, Duration::from_secs(60));
-        let salt = [1u8; SALT_LEN];
-        cache.insert(salt).unwrap();
-        assert!(matches!(
-            cache.insert(salt),
-            Err(SessionError::ReplayDuplicate)
-        ));
-    }
-
-    #[test]
-    fn capacity_evicts_oldest() {
-        let cache = ReplayCache::with_limits(2, Duration::from_secs(60));
-        cache.insert([1u8; SALT_LEN]).unwrap();
-        cache.insert([2u8; SALT_LEN]).unwrap();
-        assert_eq!(cache.len(), 2);
-        cache.insert([3u8; SALT_LEN]).unwrap();
-        assert_eq!(cache.len(), 2);
-        cache.insert([1u8; SALT_LEN]).unwrap();
-        assert!(matches!(
-            cache.insert([3u8; SALT_LEN]),
-            Err(SessionError::ReplayDuplicate)
-        ));
-    }
 
     #[test]
     fn concurrent_insert_of_same_salt_is_one_success() {

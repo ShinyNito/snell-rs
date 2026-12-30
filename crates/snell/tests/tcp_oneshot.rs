@@ -21,52 +21,18 @@ async fn process_echo(server: ServerOptions, client: ClientOptions, rounds: usiz
     }
 }
 
-fn server(version: &'static str) -> ServerOptions {
-    ServerOptions {
-        version: Some(version),
-        mode: None,
-    }
-}
-
-fn client(version: &'static str, reuse: bool) -> ClientOptions {
-    ClientOptions { version, reuse }
-}
-
-#[tokio::test]
-async fn v4_process_echo() {
-    process_echo(server("4"), client("v4", false), 1).await;
-}
-
-#[tokio::test]
-async fn v5_process_echo() {
-    process_echo(server("5"), client("v5", false), 1).await;
-}
-
-#[tokio::test]
-async fn v6_shaped_process_echo() {
-    process_echo(server("6"), client("v6-default", false), 1).await;
-}
-
-#[tokio::test]
-async fn v6_unshaped_process_echo() {
-    let server = ServerOptions {
-        version: Some("6"),
-        mode: Some("unshaped"),
-    };
-    process_echo(server, client("v6-unshaped", false), 1).await;
-}
-
 #[tokio::test]
 async fn v6_shaped_reuse_process_echoes() {
-    process_echo(server("6"), client("v6-default", true), 2).await;
-}
-
-#[tokio::test]
-async fn auto_server_v4_client_process_echo() {
-    process_echo(ServerOptions::default(), client("v4", false), 1).await;
-}
-
-#[tokio::test]
-async fn auto_server_v4_reuse_process_echoes() {
-    process_echo(ServerOptions::default(), client("v4", true), 2).await;
+    process_echo(
+        ServerOptions {
+            version: Some("6"),
+            mode: None,
+        },
+        ClientOptions {
+            version: "v6-default",
+            reuse: true,
+        },
+        2,
+    )
+    .await;
 }

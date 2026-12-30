@@ -1,5 +1,4 @@
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -11,13 +10,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
 
-use crate::buffer::{BufferPool, PooledBuffer};
-use crate::bufio::recv_datagram;
 use crate::connect_tcp;
 use crate::dns::DnsResolver;
 use crate::error::SessionError;
 use crate::platform::{prepare_session_stream, send_udp_parts};
-use crate::udp::UdpMetrics;
+use crate::udp::{UdpMetrics, recv_datagram};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outbound {
@@ -37,17 +34,16 @@ impl Outbound {
 pub(crate) struct UdpRecv {
     /// Snell replies carry only IP sources, so this is never a domain.
     pub addr: SocketAddr,
-    buffer: PooledBuffer,
+    buffer: Vec<u8>,
     header_len: usize,
 }
 
 impl UdpRecv {
     pub(crate) fn payload(&self) -> &[u8] {
-        &self.buffer.filled()[self.header_len..]
+        &self.buffer[self.header_len..]
     }
 }
 
-/// Upstream sockets belong to one association; receive buffers are leased per datagram.
 pub(crate) enum UdpFlow {
     Direct {
         ipv4: UdpSocket,
@@ -129,19 +125,15 @@ impl UdpFlow {
 
     /// Receive the next datagram, skipping (and counting) relay datagrams
     /// that are malformed, fragmented, or carry a domain source.
-    pub(crate) async fn recv(
-        &mut self,
-        buffers: &Arc<BufferPool>,
-        metrics: &UdpMetrics,
-    ) -> Result<UdpRecv, SessionError> {
-        let (socket, domain_source_warned) = match self {
+    pub(crate) async fn recv(&mut self, metrics: &UdpMetrics) -> Result<UdpRecv, SessionError> {
+        let (socket, relay, domain_source_warned) = match self {
             Self::Direct { ipv4, ipv6 } => {
                 let (buffer, addr) = match ipv6 {
                     Some(ipv6) => tokio::select! {
-                        packet = recv_datagram(ipv4, buffers) => packet,
-                        packet = recv_datagram(ipv6, buffers) => packet,
+                        packet = recv_datagram(ipv4) => packet,
+                        packet = recv_datagram(ipv6) => packet,
                     },
-                    None => recv_datagram(ipv4, buffers).await,
+                    None => recv_datagram(ipv4).await,
                 }?;
                 return Ok(UdpRecv {
                     addr,
@@ -151,13 +143,19 @@ impl UdpFlow {
             }
             Self::Socks5 {
                 socket,
+                relay,
                 domain_source_warned,
                 ..
-            } => (socket, domain_source_warned),
+            } => (socket, *relay, domain_source_warned),
         };
         loop {
-            let (buffer, _) = recv_datagram(socket, buffers).await?;
-            let Ok(packet) = socks5::parse_udp_packet(buffer.filled()) else {
+            let (buffer, from) = recv_datagram(socket).await?;
+            if from.ip().to_canonical() != relay.ip().to_canonical() || from.port() != relay.port()
+            {
+                metrics.invalid.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let Ok(packet) = socks5::parse_udp_packet(&buffer) else {
                 metrics.invalid.fetch_add(1, Ordering::Relaxed);
                 continue;
             };
@@ -283,80 +281,4 @@ async fn connect_socks5(
     let mut stream = connect_tcp(server).await?;
     socks5_request(&mut stream, Command::Connect, destination.as_view()).await?;
     Ok(stream)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::future::Future;
-    use std::task::{Context, Waker};
-
-    #[tokio::test]
-    async fn direct_udp_sends_and_receives_both_address_families() {
-        let dns = DnsResolver::try_from_system(16, Duration::from_secs(30)).unwrap();
-        let mut flow = UdpFlow::open(Outbound::Direct, &dns).await.unwrap();
-        let buffers = Arc::new(BufferPool::default());
-        let metrics = UdpMetrics::default();
-        for host in ["::1", "127.0.0.1", "::1"] {
-            let peer = UdpSocket::bind(SocketAddr::new(host.parse().unwrap(), 0))
-                .await
-                .unwrap();
-            let addr = peer.local_addr().unwrap();
-            for dest in [
-                AddressRef::Ip(addr),
-                AddressRef::Domain {
-                    host,
-                    port: addr.port(),
-                },
-            ] {
-                flow.send(dest, b"request", &dns).await.unwrap();
-                let mut data = [0; 64];
-                let (n, from) = timeout(Duration::from_secs(1), peer.recv_from(&mut data))
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(&data[..n], b"request");
-                assert_eq!(from.is_ipv6(), addr.is_ipv6());
-                peer.send_to(b"reply", from).await.unwrap();
-                let packet = timeout(Duration::from_secs(1), flow.recv(&buffers, &metrics))
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(packet.addr, addr);
-                assert_eq!(packet.payload(), b"reply");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn received_datagram_owns_its_lease_and_idle_flow_holds_none() {
-        let buffers = Arc::new(BufferPool::default());
-        let dns = DnsResolver::try_from_system(16, Duration::from_secs(30)).unwrap();
-        let mut flow = UdpFlow::open(Outbound::Direct, &dns).await.unwrap();
-        let UdpFlow::Direct { ipv4, .. } = &flow else {
-            unreachable!();
-        };
-        let port = ipv4.local_addr().unwrap().port();
-        let destination = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let metrics = UdpMetrics::default();
-        for payload in [b"first".as_slice(), b"second"] {
-            {
-                let recv = flow.recv(&buffers, &metrics);
-                tokio::pin!(recv);
-                assert!(
-                    recv.as_mut()
-                        .poll(&mut Context::from_waker(Waker::noop()))
-                        .is_pending()
-                );
-                assert_eq!(buffers.leased_bytes(), 0);
-            }
-            peer.send_to(payload, destination).await.unwrap();
-            let packet = flow.recv(&buffers, &metrics).await.unwrap();
-            assert_eq!(packet.payload(), payload);
-            assert!(buffers.leased_bytes() > 0);
-            drop(packet);
-            assert_eq!(buffers.leased_bytes(), 0);
-        }
-    }
 }

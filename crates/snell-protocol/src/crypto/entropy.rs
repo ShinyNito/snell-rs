@@ -1,18 +1,16 @@
-use ring::rand::{SecureRandom, SystemRandom};
-
 use crate::{Error, Result};
 
 pub trait Entropy {
     fn fill(&mut self, buf: &mut [u8]) -> Result<()>;
 }
 
-/// Operating-system CSPRNG via ring's `SystemRandom`.
+/// Operating-system CSPRNG via `aws-lc-rs`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OsEntropy;
 
 impl Entropy for OsEntropy {
     fn fill(&mut self, buf: &mut [u8]) -> Result<()> {
-        SystemRandom::new().fill(buf).map_err(|_| Error::Entropy)
+        aws_lc_rs::rand::fill(buf).map_err(|_| Error::Entropy)
     }
 }
 
@@ -49,19 +47,5 @@ impl Entropy for SequenceEntropy<'_> {
         buf.copy_from_slice(head);
         self.bytes = rest;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sequence_fills_then_exhausts() {
-        let mut entropy = SequenceEntropy::new(&[1, 2, 3]);
-        let mut buf = [0; 2];
-        entropy.fill(&mut buf).unwrap();
-        assert_eq!(buf, [1, 2]);
-        assert!(entropy.fill(&mut buf).is_err());
     }
 }

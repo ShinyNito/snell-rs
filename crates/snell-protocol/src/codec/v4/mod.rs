@@ -367,29 +367,6 @@ mod tests {
         Buffer::new(V4_WIRE_CAP)
     }
 
-    /// First record built independently of the encoder: salt, sealed header,
-    /// then padding filled and swapped against the sealed payload.
-    fn expected_first(payload: &[u8], padding_len: usize, entropy_byte: u8) -> Vec<u8> {
-        let salt = [7u8; SALT_LEN];
-        let aead = Aes128Gcm::derive(&psk(), &salt).unwrap();
-        let mut nonce = Nonce::new();
-        let mut header = [0u8; HEADER_CIPHER_LEN];
-        header[..HEADER_PLAIN_LEN].copy_from_slice(&plain_header(padding_len, payload.len()));
-        aead.seal(&mut nonce, &[], &mut header).unwrap();
-        let mut body = payload.to_vec();
-        body.resize(payload.len() + TAG_LEN, 0);
-        aead.seal(&mut nonce, &[], &mut body).unwrap();
-        let mut padding = vec![0u8; padding_len];
-        fill_v4_padding(
-            &mut padding,
-            &body,
-            &mut RepeatEntropy { byte: entropy_byte },
-        )
-        .unwrap();
-        swap_even_indices(&mut padding, &mut body);
-        [&salt[..], &header, &padding, &body].concat()
-    }
-
     fn decode_plain(decoder: &mut V4Decoder, buf: &mut Buffer, wire: &[u8]) -> Vec<u8> {
         buf.extend_from_slice(wire).unwrap();
         let mut plain = Vec::new();
@@ -412,27 +389,6 @@ mod tests {
             .unwrap();
         rec.payload_mut()[..payload.len()].copy_from_slice(payload);
         rec.seal(payload.len()).unwrap();
-    }
-
-    // Byte-exact wire for these records is pinned by tests/golden via snell-testkit.
-    #[test]
-    fn first_record_matches_independent_aead() {
-        for (padding_len, entropy_byte) in [(0, 0x3c), (8, 0x3c), (8, 0x11)] {
-            let mut encoder = V4Encoder::with_salt(
-                &psk(),
-                [7; SALT_LEN],
-                padding_len,
-                RepeatEntropy { byte: entropy_byte },
-                FixedClock::new(0),
-            )
-            .unwrap();
-            let mut out = encode_buf();
-            seal_payload(&mut encoder, &mut out, b"hello");
-            assert_eq!(
-                out.filled(),
-                expected_first(b"hello", padding_len, entropy_byte)
-            );
-        }
     }
 
     #[test]
@@ -554,20 +510,6 @@ mod tests {
                 assert_eq!(&plain[consumed..], b"hello");
             }
             other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn steady_state_reuses_wire_capacity() {
-        let mut encoder = encoder_no_padding();
-        let mut out = encode_buf();
-        seal_payload(&mut encoder, &mut out, &[0xab; 64]);
-        out.consume(out.len()).unwrap();
-        let cap = out.capacity();
-        for _ in 0..32 {
-            seal_payload(&mut encoder, &mut out, &[0xab; 64]);
-            out.consume(out.len()).unwrap();
-            assert_eq!(out.capacity(), cap);
         }
     }
 

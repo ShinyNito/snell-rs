@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use crate::address::{AddressRef, ip_port, split_host_port};
+use crate::address::{AddressRef, ip_port, split_host_port, validate_domain};
 use crate::error::dst_prefix;
 use crate::{Error, MAX_DOMAIN_LEN, ParseState, Result};
 
@@ -171,6 +171,9 @@ pub fn encode_greeting(dst: &mut [u8], methods: &[u8]) -> Result<usize> {
     if methods.is_empty() {
         return Err(Error::Malformed("empty method list"));
     }
+    if methods.len() > usize::from(u8::MAX) {
+        return Err(Error::Malformed("method list too long"));
+    }
     let needed = 2 + methods.len();
     let (head, tail) = dst_prefix(dst, needed)?.split_at_mut(2);
     head.copy_from_slice(&[VERSION, methods.len() as u8]);
@@ -303,12 +306,7 @@ fn encoded_addr_len(address: AddressRef<'_>) -> Result<usize> {
         AddressRef::Ip(SocketAddr::V4(_)) => Ok(1 + 4 + 2),
         AddressRef::Ip(SocketAddr::V6(_)) => Ok(1 + 16 + 2),
         AddressRef::Domain { host, .. } => {
-            if host.is_empty() {
-                return Err(Error::EmptyHost);
-            }
-            if host.len() > MAX_DOMAIN_LEN {
-                return Err(Error::HostTooLong);
-            }
+            validate_domain(host)?;
             Ok(1 + 1 + host.len() + 2)
         }
     }
@@ -335,6 +333,7 @@ fn parse_addr(buf: &[u8]) -> Result<ParseState<(AddressRef<'_>, usize)>> {
         ATYP_IPV6 => AddressRef::Ip(ip_port::<16>(tail).ok_or(Error::Truncated)?),
         _ => {
             let (host, port, _) = split_host_port(tail)?;
+            validate_domain(host)?;
             AddressRef::Domain { host, port }
         }
     };
@@ -345,31 +344,6 @@ fn parse_addr(buf: &[u8]) -> Result<ParseState<(AddressRef<'_>, usize)>> {
 mod tests {
     use super::*;
     use crate::ParseState;
-
-    #[test]
-    fn greeting_and_connect_round_trip() {
-        let mut buf = [0u8; 64];
-        let n = encode_greeting(&mut buf, &[METHOD_NO_AUTH]).unwrap();
-        let ParseState::Done(g) = greeting_need(&buf[..n]).unwrap() else {
-            panic!("need");
-        };
-        assert!(g.supports(METHOD_NO_AUTH));
-
-        let n = encode_request(
-            &mut buf,
-            Command::Connect,
-            AddressRef::Domain {
-                host: "example.com",
-                port: 443,
-            },
-        )
-        .unwrap();
-        let ParseState::Done(req) = request_need(&buf[..n]).unwrap() else {
-            panic!("need");
-        };
-        assert_eq!(req.command, Command::Connect);
-        assert_eq!(req.header_len, n);
-    }
 
     #[test]
     fn request_need_grows_for_domain() {

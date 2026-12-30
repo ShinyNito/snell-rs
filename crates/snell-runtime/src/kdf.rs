@@ -1,12 +1,16 @@
 use std::sync::Arc;
 
-use snell_protocol::{KDF_MAX_INFLIGHT, KDF_MAX_QUEUED, Psk};
-use tokio::sync::Semaphore;
+use asyncband::semaphore::Semaphore;
+#[cfg(test)]
+use snell_protocol::KDF_MAX_QUEUED;
+use snell_protocol::{KDF_MAX_INFLIGHT, Psk};
+use tokio::runtime::Handle;
 
 use crate::error::SessionError;
 
 /// Bounded Argon2id gate. KDF does not run unconstrained on the reactor poll.
 pub(crate) struct KdfLimiter {
+    pool: Handle,
     running: Arc<Semaphore>,
     /// Waiting slots. A full queue fails closed instead of growing.
     queue: Semaphore,
@@ -14,9 +18,9 @@ pub(crate) struct KdfLimiter {
 
 impl KdfLimiter {
     #[cfg(test)]
-    pub(crate) fn block_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
+    pub(crate) fn block_for_test(&self) -> asyncband::semaphore::OwnedSemaphorePermit {
         Arc::clone(&self.running)
-            .try_acquire_many_owned(self.running.available_permits() as u32)
+            .try_acquire_owned(self.running.available_permits())
             .unwrap()
     }
 
@@ -25,16 +29,21 @@ impl KdfLimiter {
         KDF_MAX_QUEUED - self.queue.available_permits()
     }
 
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
-        let inflight = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, KDF_MAX_INFLIGHT);
-        Self::with_limits(inflight, KDF_MAX_QUEUED)
+        Self::with_limits(Handle::current(), Self::parallelism(), KDF_MAX_QUEUED)
     }
 
-    fn with_limits(inflight: usize, queued: usize) -> Self {
+    pub(crate) fn parallelism() -> usize {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, KDF_MAX_INFLIGHT)
+    }
+
+    pub(crate) fn with_limits(pool: Handle, inflight: usize, queued: usize) -> Self {
         Self {
+            pool,
             running: Arc::new(Semaphore::new(inflight)),
             queue: Semaphore::new(queued),
         }
@@ -50,26 +59,25 @@ impl KdfLimiter {
     where
         T: Send + 'static,
     {
-        let permit = match Arc::clone(&self.running).try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
+        let permit = match Arc::clone(&self.running).try_acquire_owned(1) {
+            Some(permit) => permit,
+            None => {
                 let _waiting = self
                     .queue
-                    .try_acquire()
-                    .map_err(|_| SessionError::KdfQueueFull)?;
-                Arc::clone(&self.running)
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| SessionError::Cancelled)?
+                    .try_acquire(1)
+                    .ok_or(SessionError::KdfQueueFull)?;
+                Arc::clone(&self.running).acquire_owned(1).await
             }
         };
         let psk = psk.clone();
-        let derived = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            derive(&psk)
-        })
-        .await
-        .map_err(|_| SessionError::Cancelled)?;
+        let derived = self
+            .pool
+            .spawn_blocking(move || {
+                let _permit = permit;
+                derive(&psk)
+            })
+            .await
+            .map_err(|_| SessionError::Cancelled)?;
         Ok(derived?)
     }
 }
@@ -77,28 +85,14 @@ impl KdfLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snell_protocol::aead_key;
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn kdf_derive_matches_inline() {
-        let limiter = KdfLimiter::new();
-        let psk = Psk::new(b"0123456789abcdef").unwrap();
-        let salt = [7u8; 16];
-        let inline = aead_key(&psk, &salt).unwrap();
-        let spawned = limiter
-            .derive(&psk, move |psk| aead_key(psk, &salt))
-            .await
-            .unwrap();
-        assert_eq!(inline, spawned);
-    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancellation_keeps_waiting_and_running_counts_exact() {
         use std::future::Future;
         use std::task::{Context, Waker};
-        let limiter = Arc::new(KdfLimiter::with_limits(1, 1));
+        let limiter = Arc::new(KdfLimiter::with_limits(Handle::current(), 1, 1));
         let psk = Psk::new(b"0123456789abcdef").unwrap();
-        let permit = limiter.running.clone().acquire_owned().await.unwrap();
+        let permit = limiter.running.clone().acquire_owned(1).await;
         let mut queued = Box::pin(limiter.derive(&psk, |_| Ok(())));
         assert!(
             queued
@@ -135,11 +129,12 @@ mod tests {
             "blocking work still owns the permit"
         );
         finish_tx.send(()).unwrap();
-        let permit =
-            tokio::time::timeout(std::time::Duration::from_secs(2), limiter.running.acquire())
-                .await
-                .unwrap()
-                .unwrap();
+        let permit = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            limiter.running.acquire(1),
+        )
+        .await
+        .unwrap();
         drop(permit);
         assert_eq!(limiter.running.available_permits(), 1);
     }

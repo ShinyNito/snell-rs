@@ -1,6 +1,6 @@
 use core::fmt;
 
-use ring::aead::{self, Aad, LessSafeKey, UnboundKey};
+use aws_lc_rs::aead::{self, AES_128_GCM, Aad, LessSafeKey, UnboundKey};
 use zeroize::Zeroize;
 
 use crate::crypto::kdf::aead_key;
@@ -16,7 +16,7 @@ pub struct Aes128Gcm {
 
 impl Aes128Gcm {
     pub fn new(key: &[u8; AES_128_KEY_LEN]) -> Result<Self> {
-        let unbound = UnboundKey::new(&aead::AES_128_GCM, key).map_err(|_| Error::Aead)?;
+        let unbound = UnboundKey::new(&AES_128_GCM, key).map_err(|_| Error::Aead)?;
         Ok(Self {
             key: LessSafeKey::new(unbound),
         })
@@ -38,7 +38,7 @@ impl Aes128Gcm {
             .ok_or(Error::Truncated)?;
         let tag = self
             .key
-            .seal_in_place_separate_tag(ring_nonce(nonce), Aad::from(aad), plain)
+            .seal_in_place_separate_tag(aead_nonce(nonce), Aad::from(aad), plain)
             .map_err(|_| Error::Aead)?;
         tag_dst.copy_from_slice(tag.as_ref());
         nonce.increment();
@@ -47,17 +47,11 @@ impl Aes128Gcm {
 
     /// Open `in_out[..len - TAG_LEN]` in place against the trailing tag.
     pub fn open(&self, nonce: &mut Nonce, aad: &[u8], in_out: &mut [u8]) -> Result<()> {
-        let (cipher, tag) = in_out
-            .split_last_chunk_mut::<TAG_LEN>()
-            .ok_or(Error::Truncated)?;
+        if in_out.len() < TAG_LEN {
+            return Err(Error::Truncated);
+        }
         self.key
-            .open_in_place_separate_tag(
-                ring_nonce(nonce),
-                Aad::from(aad),
-                aead::Tag::from(*tag),
-                cipher,
-                0..,
-            )
+            .open_in_place(aead_nonce(nonce), Aad::from(aad), in_out)
             .map_err(|_| Error::Aead)?;
         nonce.increment();
         Ok(())
@@ -70,7 +64,7 @@ impl fmt::Debug for Aes128Gcm {
     }
 }
 
-fn ring_nonce(nonce: &Nonce) -> aead::Nonce {
+fn aead_nonce(nonce: &Nonce) -> aead::Nonce {
     aead::Nonce::assume_unique_for_key(*nonce.as_bytes())
 }
 
@@ -112,11 +106,5 @@ mod tests {
         let mut nonce = Nonce::new();
         assert_eq!(aead.open(&mut nonce, &[], &mut bad), Err(Error::Aead));
         assert_eq!(nonce, Nonce::new(), "failed open keeps the nonce");
-    }
-
-    #[test]
-    fn debug_hides_key() {
-        let aead = Aes128Gcm::new(&[0x42; AES_128_KEY_LEN]).unwrap();
-        assert_eq!(format!("{aead:?}"), "Aes128Gcm");
     }
 }

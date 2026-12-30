@@ -7,27 +7,25 @@ mod udp;
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use asyncband::semaphore::Semaphore;
 use snell_protocol::socks5::Reply;
 use snell_protocol::{
-    Address, ProtocolFlavor, Psk, RecordDecoder, V4Decoder, V4Encoder, V6ShapedDecoder,
+    Address, Buffer, ProtocolFlavor, Psk, V4Decoder, V4Encoder, V6_WIRE_CAP, V6ShapedDecoder,
     V6ShapedEncoder, V6UnshapedDecoder, V6UnshapedEncoder,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
-use tracing::{Instrument, debug, info, warn};
+use tracing::{debug, info};
 
-use crate::buffer::{BufferPool, PooledBuffer};
-use crate::codec::{Codec, with_codec};
+use crate::codec::Codec;
+use crate::connect_tcp;
 use crate::error::SessionError;
 use crate::kdf::KdfLimiter;
-use crate::platform::{AcceptLoop, prepare_session_stream};
-use crate::session::{read_server_tunnel, relay, with_handshake_timeout, write_connect};
+use crate::platform::prepare_session_stream;
+use crate::session::{SnellConn, with_handshake_timeout};
 use crate::udp::UdpOptions;
-use crate::{bind_listener, connect_tcp};
+use crate::worker::{Endpoint, serve_on};
 pub(crate) use pool::Connection;
 pub use pool::ReusePool;
 use socks::{Socks5Command, accept_socks5, socks5_reply_from_error, write_socks5_reply};
@@ -41,17 +39,6 @@ pub struct ClientConfig {
     /// CONNECT_V2 reuse through this pool; `None` opens one-shot sessions.
     pub pool: Option<ReusePool>,
     pub udp: UdpOptions,
-    pub buffers: Arc<BufferPool>,
-}
-
-pub async fn run_client(config: ClientConfig) -> Result<(), SessionError> {
-    let listener = bind_listener(config.listen).inspect_err(|error| {
-        tracing::error!(error = %error, listen = %config.listen, "bind failed");
-    })?;
-    serve_client(listener, config, async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await
 }
 
 pub async fn serve_client(
@@ -59,48 +46,10 @@ pub async fn serve_client(
     config: ClientConfig,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), SessionError> {
-    tokio::pin!(shutdown);
-    let config = Arc::new(config);
-    let kdf = Arc::new(KdfLimiter::new());
-    let udp_controls = Arc::new(Semaphore::new(config.udp.limits.max_controls));
-    let mut reuse_maintenance = tokio::time::interval(std::time::Duration::from_secs(1));
-    let mut accept = AcceptLoop::new(&listener);
-    let session_ids = AtomicU64::new(1);
-    info!(listen = %listener.local_addr()?, "client started");
-    loop {
-        tokio::select! {
-            _ = &mut shutdown => {
-                info!("client shutting down");
-                return Ok(());
-            }
-            _ = reuse_maintenance.tick(), if config.pool.is_some() => {
-                if let Some(pool) = &config.pool { pool.expire(); }
-            }
-            accepted = accept.next() => {
-                let (stream, peer) = accepted?;
-                let config = Arc::clone(&config);
-                let kdf = Arc::clone(&kdf);
-                let udp_controls = Arc::clone(&udp_controls);
-                let id = session_ids.fetch_add(1, Ordering::Relaxed);
-                let span = tracing::info_span!("session", id, peer = %peer);
-                tokio::spawn(async move {
-                    debug!("accepted");
-                    match handle_client(stream, &config, &kdf, &udp_controls).await {
-                        Ok(()) => debug!("session finished"),
-                        Err(error) if error.is_peer_closed() => {
-                            debug!(error = %error, "session closed by peer");
-                        }
-                        Err(error) => {
-                            warn!(error = %error, "session terminated with unexpected error");
-                        }
-                    }
-                }.instrument(span));
-            }
-        }
-    }
+    serve_on(listener, Endpoint::Client(config), shutdown).await
 }
 
-async fn handle_client(
+pub(crate) async fn handle_client(
     mut local: TcpStream,
     config: &ClientConfig,
     kdf: &KdfLimiter,
@@ -114,9 +63,12 @@ async fn handle_client(
             // Boxed: dialing, CONNECT, and the destination itself are dead once
             // the tunnel is open, so the relay does not reserve their space.
             let mut tunnel = Box::pin(open(&mut local, config, destination, kdf)).await?;
-            if relay_tunnel(&mut local, config, &mut tunnel).await?
-                && let Some(pool) = &config.pool
-                && pool.put(tunnel.conn)
+            tunnel
+                .relay_with(&mut local, config.pool.is_some(), false)
+                .await?;
+            if let Some(pool) = &config.pool
+                && let Some(conn) = tunnel.into_connection()
+                && pool.put(conn)
             {
                 debug!(pool_len = pool.len(), "returned connection to reuse pool");
             }
@@ -137,7 +89,7 @@ async fn open(
     config: &ClientConfig,
     destination: Address,
     kdf: &KdfLimiter,
-) -> Result<Tunnel, SessionError> {
+) -> Result<SnellConn, SessionError> {
     let Established {
         tunnel,
         leftover,
@@ -159,32 +111,10 @@ async fn open(
     Ok(tunnel)
 }
 
-/// Relay `local` through the tunnel until either side closes. Returns
-/// whether the connection can go back to the reuse pool.
-async fn relay_tunnel(
-    local: &mut TcpStream,
-    config: &ClientConfig,
-    tunnel: &mut Tunnel,
-) -> Result<bool, SessionError> {
-    let reuse = config.pool.is_some();
-    let Tunnel { conn, recv } = tunnel;
-    let Connection { stream, codec } = conn;
-    Ok(with_codec!(codec, |encoder, decoder| {
-        relay(stream, local, encoder, decoder, recv, reuse).await?;
-        reuse && recv.is_empty() && !decoder.has_unconsumed_plaintext()
-    }))
-}
-
-/// A Snell connection with an open tunnel, and its receive lease.
-struct Tunnel {
-    conn: Connection,
-    recv: PooledBuffer,
-}
-
 /// A tunnel just established, with the stream bytes that arrived with the
 /// server's reply and whether its connection came from the pool.
 struct Established {
-    tunnel: Tunnel,
+    tunnel: SnellConn,
     leftover: Vec<u8>,
     reused: bool,
 }
@@ -198,12 +128,12 @@ async fn establish(
     kdf: &KdfLimiter,
 ) -> Result<Established, SessionError> {
     let reuse = config.pool.is_some();
-    if let Some(mut conn) = config.pool.as_ref().and_then(ReusePool::take) {
-        let mut recv = config.buffers.get(snell_protocol::V6_WIRE_CAP);
-        match open_tunnel(&mut conn, &mut recv, destination, reuse, config, kdf).await {
+    if let Some(Connection { stream, codec }) = config.pool.as_ref().and_then(ReusePool::take) {
+        let mut conn = SnellConn::new(stream, codec, Buffer::empty(V6_WIRE_CAP));
+        match open_tunnel(&mut conn, destination, reuse, config, kdf).await {
             Ok(leftover) => {
                 return Ok(Established {
-                    tunnel: Tunnel { conn, recv },
+                    tunnel: conn,
                     leftover,
                     reused: true,
                 });
@@ -213,10 +143,9 @@ async fn establish(
         }
     }
     let mut conn = dial(config, kdf).await?;
-    let mut recv = config.buffers.get(snell_protocol::V6_WIRE_CAP);
-    let leftover = open_tunnel(&mut conn, &mut recv, destination, reuse, config, kdf).await?;
+    let leftover = open_tunnel(&mut conn, destination, reuse, config, kdf).await?;
     Ok(Established {
-        tunnel: Tunnel { conn, recv },
+        tunnel: conn,
         leftover,
         reused: false,
     })
@@ -227,7 +156,7 @@ async fn establish(
 pub(crate) async fn dial(
     config: &ClientConfig,
     kdf: &KdfLimiter,
-) -> Result<Connection, SessionError> {
+) -> Result<SnellConn, SessionError> {
     let stream = connect_tcp(config.server).await?;
     let psk = &config.psk;
     let codec = match config.version {
@@ -244,35 +173,23 @@ pub(crate) async fn dial(
             decoder: V6UnshapedDecoder::new(psk.clone()),
         },
     };
-    Ok(Connection { stream, codec })
+    Ok(SnellConn::new(stream, codec, Buffer::empty(V6_WIRE_CAP)))
 }
 
 /// Send CONNECT and wait for the server's Tunnel reply; returns any stream
 /// bytes that arrived with it.
 async fn open_tunnel(
-    conn: &mut Connection,
-    recv: &mut PooledBuffer,
+    conn: &mut SnellConn,
     destination: &Address,
     reuse: bool,
     config: &ClientConfig,
     kdf: &KdfLimiter,
 ) -> Result<Vec<u8>, SessionError> {
-    // `connect_tcp` already set the socket options of dialed connections.
-    let Connection { stream, codec } = conn;
-    with_codec!(codec, |encoder, decoder| {
-        with_handshake_timeout(async {
-            write_connect(
-                encoder,
-                &config.buffers,
-                stream,
-                destination.as_view(),
-                reuse,
-            )
-            .await?;
-            read_server_tunnel(decoder, recv, stream, kdf, &config.psk).await
-        })
-        .await
+    with_handshake_timeout(async {
+        conn.write_connect(destination.as_view(), reuse).await?;
+        conn.read_server_reply(kdf, &config.psk).await
     })
+    .await
 }
 
 async fn write_socks5_fail(local: &mut TcpStream, error: impl Into<SessionError>) -> SessionError {

@@ -99,8 +99,7 @@ async fn start_pair(flavor: ProtocolFlavor, pool: ReusePool) -> Pair {
         psk: psk.clone(),
         selection: ProtocolSelection::Exact(flavor),
         outbound: Outbound::Direct,
-        buffers: Default::default(),
-        udp: UdpOptions::new().unwrap(),
+        udp: UdpOptions::default(),
         tcp_brutal: None,
     };
     tokio::spawn(async move {
@@ -115,8 +114,7 @@ async fn start_pair(flavor: ProtocolFlavor, pool: ReusePool) -> Pair {
         psk,
         version: flavor,
         pool: Some(pool),
-        buffers: Default::default(),
-        udp: UdpOptions::new().unwrap(),
+        udp: UdpOptions::default(),
     };
     tokio::spawn(async move {
         let _ = serve_client(client_listener, client_cfg, async {

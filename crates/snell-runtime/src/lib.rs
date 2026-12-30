@@ -2,15 +2,11 @@
 //!
 //! Owns sockets, tasks, timeouts, reuse, auto-detect, replay, outbound,
 //! bounded KDF, the SOCKS5 UDP dispatcher, and platform socket options.
-//! The TCP hot path uses borrowed split, `try_join!`, and one vectored write
-//! per batch of records in a [`snell_protocol::Buffer`]: no `mpsc`, no
-//! per-record `Vec`, no unconditional `flush`. UDP associations may use a
-//! bounded `mpsc` per association.
+//! The TCP hot path uses borrowed split, `try_join!`, and no
+//! per-record flushes or channels.
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
-mod buffer;
-mod bufio;
 mod client;
 mod codec;
 mod dns;
@@ -21,6 +17,7 @@ mod replay;
 mod server;
 mod session;
 mod udp;
+mod worker;
 
 use std::io;
 use std::net::SocketAddr;
@@ -30,13 +27,13 @@ use snell_protocol::TCP_CONNECT_TIMEOUT_SECS;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::timeout;
 
-pub use buffer::BufferPool;
-pub use client::{ClientConfig, ReusePool, run_client, serve_client};
+pub use client::{ClientConfig, ReusePool, serve_client};
 pub use error::SessionError;
 pub use platform::{PlatformError, TcpBrutal};
-pub use server::{Outbound, ServerConfig, run_server, serve_server};
+pub use server::{Outbound, ServerConfig, serve_server};
 pub use snell_protocol::{ProtocolFlavor, ProtocolSelection};
 pub use udp::{UdpLimits, UdpMetrics, UdpOptions};
+pub use worker::{Endpoint, run_workers};
 
 fn new_tcp_socket(addr: SocketAddr) -> io::Result<TcpSocket> {
     if addr.is_ipv4() {

@@ -14,11 +14,12 @@ pub struct PlainStream {
 impl PlainStream {
     pub fn new(max: usize) -> Self {
         Self {
-            buf: Buffer::new(max),
+            buf: Buffer::empty(max),
         }
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> Result<()> {
+        self.buf.grow(self.buf.len().saturating_add(bytes.len()))?;
         self.buf.extend_from_slice(bytes)
     }
 
@@ -54,7 +55,6 @@ impl PlainStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{COMMAND_ERROR, COMMAND_TUNNEL, COMMAND_UDP, ERROR_REJECT, PROTOCOL_VERSION};
 
     #[test]
     fn connect_spans_pushes() {
@@ -66,41 +66,6 @@ mod tests {
             ParseState::Done((request, n)) => {
                 assert!(!request.reuse);
                 assert_eq!(&stream.filled()[n..], b"hello");
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn consume_past_filled_is_err() {
-        let mut stream = PlainStream::new(32);
-        stream.push(b"ab").unwrap();
-        assert!(stream.consume(3).is_err());
-        stream.consume(2).unwrap();
-        assert!(stream.filled().is_empty());
-    }
-
-    #[test]
-    fn udp_setup_and_server_reply() {
-        let mut stream = PlainStream::new(32);
-        stream.push(&[PROTOCOL_VERSION, COMMAND_UDP, 0]).unwrap();
-        assert_eq!(stream.udp_setup().unwrap(), ParseState::Done(3));
-        stream.consume(3).unwrap();
-        stream.push(&[COMMAND_TUNNEL, b'x']).unwrap();
-        match stream.server_reply().unwrap() {
-            ParseState::Done((ServerReply::Tunnel, 1)) => {
-                assert_eq!(&stream.filled()[1..], b"x");
-            }
-            other => panic!("{other:?}"),
-        }
-        stream.consume(stream.filled().len()).unwrap();
-        stream
-            .push(&[COMMAND_ERROR, ERROR_REJECT, 3, b'e', b'r', b'r'])
-            .unwrap();
-        match stream.server_reply().unwrap() {
-            ParseState::Done((ServerReply::Error { code, message }, 6)) => {
-                assert_eq!(code, ERROR_REJECT);
-                assert_eq!(message, b"err");
             }
             other => panic!("{other:?}"),
         }

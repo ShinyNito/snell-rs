@@ -1,13 +1,9 @@
-#![allow(unsafe_code)]
-#![deny(unsafe_op_in_unsafe_fn)]
-
-use std::mem::MaybeUninit;
+use bytes::BufMut;
 
 use crate::codec::RecordEncoder;
 use crate::codec::record::EncoderState;
 use crate::{Error, Result};
 
-/// Fixed backing allocation and a live byte range; never grows implicitly.
 pub struct Buffer {
     storage: Vec<u8>,
     start: usize,
@@ -23,7 +19,6 @@ impl Buffer {
         }
     }
 
-    /// No allocation; the runtime supplies backing storage on demand.
     pub fn empty(max: usize) -> Self {
         Self {
             storage: Vec::new(),
@@ -36,21 +31,25 @@ impl Buffer {
         &mut self.storage[self.start..]
     }
 
-    /// Replace the allocation, copying only live bytes. Invalidates absolute
-    /// codec offsets: callers must first consume every decoded record.
-    pub fn replace_storage(&mut self, mut storage: Vec<u8>) -> Result<Vec<u8>> {
-        if storage.capacity() < self.len() {
-            return Err(Error::BufferTooSmall {
-                needed: self.len(),
-                available: storage.capacity(),
-            });
+    pub fn grow(&mut self, needed: usize) -> Result<()> {
+        if needed > self.max {
+            return Err(Error::PayloadTooLarge);
         }
-        storage.clear();
-        storage.extend_from_slice(self.filled());
-        self.start = 0;
-        let mut previous = std::mem::replace(&mut self.storage, storage);
-        previous.clear();
-        Ok(previous)
+        if needed > self.capacity() {
+            self.storage
+                .try_reserve_exact(needed - self.storage.len())
+                .map_err(|_| Error::BufferTooSmall {
+                    needed,
+                    available: self.capacity(),
+                })?;
+        }
+        Ok(())
+    }
+
+    pub fn writable(&mut self, min: usize) -> Result<impl BufMut + '_> {
+        self.ensure_spare(min)?;
+        let remaining = self.capacity().min(self.max) - self.storage.len();
+        Ok((&mut self.storage).limit(remaining))
     }
 
     /// Release storage only when there are no live bytes.
@@ -60,11 +59,6 @@ impl Buffer {
         }
         self.start = 0;
         Some(std::mem::take(&mut self.storage))
-    }
-
-    pub fn into_storage(mut self) -> Vec<u8> {
-        self.storage.clear();
-        self.storage
     }
 
     pub fn filled(&self) -> &[u8] {
@@ -92,8 +86,7 @@ impl Buffer {
         self.storage.len()
     }
 
-    /// Ensure at least `min` writable bytes, then return the entire uninitialized tail.
-    pub fn spare_capacity_mut(&mut self, min: usize) -> Result<&mut [MaybeUninit<u8>]> {
+    fn ensure_spare(&mut self, min: usize) -> Result<()> {
         let live = self.len();
         if live.checked_add(min).is_none_or(|needed| needed > self.max) {
             return Err(Error::PayloadTooLarge);
@@ -109,9 +102,7 @@ impl Buffer {
         if self.capacity().min(self.max) - self.storage.len() < min {
             self.compact();
         }
-        let writable = self.capacity().min(self.max) - self.storage.len();
-        let spare = self.storage.spare_capacity_mut();
-        Ok(&mut spare[..writable])
+        Ok(())
     }
 
     /// Absolute end index of committed storage. Record bookkeeping only;
@@ -120,39 +111,22 @@ impl Buffer {
         self.storage.len()
     }
 
-    /// Reserve capacity for a whole record of `total` bytes (may compact once),
-    /// then zero-fill and commit only the first `fixed` bytes. Returns the
-    /// record start index.
-    ///
-    /// Until `total - fixed` further bytes are committed, subsequent
-    /// [`Self::reserve_zeroed`], [`Self::extend_from_slice`], and
-    /// [`Self::commit`] calls within the record cannot compact or fail
-    /// for capacity, so absolute indices stay valid.
     pub(crate) fn reserve_record(&mut self, total: usize, fixed: usize) -> Result<usize> {
         debug_assert!(fixed <= total);
-        self.spare_capacity_mut(total)?;
+        self.ensure_spare(total)?;
         let start = self.storage.len();
         self.extend_zeroed(fixed);
         Ok(start)
     }
 
-    /// Copy `bytes` into the uninitialized tail and commit them.
     pub fn extend_from_slice(&mut self, bytes: &[u8]) -> Result<()> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        self.spare_capacity_mut(bytes.len())?[..bytes.len()].write_copy_of_slice(bytes);
-        // SAFETY: the bounds-checked write initialized `bytes.len()` spare bytes.
-        unsafe { self.storage.set_len(self.storage.len() + bytes.len()) };
+        self.ensure_spare(bytes.len())?;
+        self.storage.extend_from_slice(bytes);
         Ok(())
     }
 
-    /// Zero-fill and commit `n` spare bytes. The slice index bounds `n` by
-    /// the allocation; callers have already checked it against `max`.
     fn extend_zeroed(&mut self, n: usize) {
-        self.storage.spare_capacity_mut()[..n].fill(MaybeUninit::new(0));
-        // SAFETY: the bounds-checked fill initialized `n` spare bytes.
-        unsafe { self.storage.set_len(self.storage.len() + n) };
+        self.storage.resize(self.storage.len() + n, 0);
     }
 
     /// Zero-commit up to absolute index `end` inside capacity a record
@@ -174,48 +148,15 @@ impl Buffer {
         }
     }
 
-    /// Entire uninitialized tail without compaction. The caller may initialize
-    /// a prefix of it (for example through Tokio `ReadBuf::uninit`) and then
-    /// commit with [`Self::commit`].
-    pub(crate) fn spare_uninit(&mut self) -> &mut [MaybeUninit<u8>] {
-        let writable = self.capacity().min(self.max) - self.storage.len();
-        let spare = self.storage.spare_capacity_mut();
-        &mut spare[..writable]
-    }
-
     /// Zero-fill `n` bytes of spare and commit them. Returns the start index after compact.
     pub fn reserve_zeroed(&mut self, n: usize) -> Result<usize> {
         if n == 0 {
             return Ok(self.storage.len());
         }
-        self.spare_capacity_mut(n)?;
+        self.ensure_spare(n)?;
         let start = self.storage.len();
         self.extend_zeroed(n);
         Ok(start)
-    }
-
-    /// # Safety
-    ///
-    /// `storage[old_len..old_len + n]` must already be initialized.
-    ///
-    /// A bare length is not an initialization proof:
-    /// ```compile_fail
-    /// let mut buffer = snell_protocol::Buffer::new(16);
-    /// buffer.commit(16).unwrap();
-    /// ```
-    pub unsafe fn commit(&mut self, n: usize) -> Result<()> {
-        let writable = self.capacity().min(self.max) - self.storage.len();
-        if n > writable {
-            return Err(Error::BufferTooSmall {
-                needed: self.storage.len().saturating_add(n),
-                available: self.storage.len() + writable,
-            });
-        }
-        let new_len = self.storage.len() + n;
-        unsafe {
-            self.storage.set_len(new_len);
-        }
-        Ok(())
     }
 
     pub(crate) fn range_mut(&mut self, start: usize, end: usize) -> &mut [u8] {
@@ -278,11 +219,6 @@ pub struct Slot {
 
 /// A record reserved in a [`Buffer`] by a [`RecordEncoder`]: write the
 /// payload, then seal it. Dropping it unsealed cancels the record.
-///
-/// The payload is written either through [`payload_mut`](Self::payload_mut)
-/// and sealed with [`seal`](Self::seal), or read straight into
-/// [`payload_uninit`](Self::payload_uninit) and sealed with
-/// [`seal_init`](Self::seal_init), which skips zero-filling it first.
 #[must_use = "unsealed reservations are cancelled on drop"]
 pub struct Reservation<'a, E: RecordEncoder> {
     encoder: &'a mut E,
@@ -321,15 +257,9 @@ impl<'a, E: RecordEncoder> Reservation<'a, E> {
         self.buf.range_mut(self.unwritten_start(), end)
     }
 
-    /// The uninitialized payload after the prefix, for example for Tokio's
-    /// `ReadBuf::uninit`. Empty once [`payload_mut`](Self::payload_mut) has
-    /// zero-filled it.
-    pub fn payload_uninit(&mut self) -> &mut [MaybeUninit<u8>] {
-        if self.buf.end() != self.unwritten_start() {
-            return &mut [];
-        }
-        let capacity = self.capacity();
-        &mut self.buf.spare_uninit()[..capacity]
+    pub fn writable(&mut self) -> impl BufMut + '_ {
+        let remaining = self.slot.payload_start + self.slot.max_payload - self.buf.end();
+        (&mut self.buf.storage).limit(remaining)
     }
 
     /// Seal `written` bytes of [`payload_mut`](Self::payload_mut). Returns
@@ -339,24 +269,6 @@ impl<'a, E: RecordEncoder> Reservation<'a, E> {
         if self.buf.end() < self.slot.payload_start + total {
             return Err(Error::PendingWire);
         }
-        self.finish(total)
-    }
-
-    /// Seal `written` bytes initialized in
-    /// [`payload_uninit`](Self::payload_uninit). Returns the record's split,
-    /// as [`seal`](Self::seal) does.
-    ///
-    /// # Safety
-    /// The first `written` bytes of `payload_uninit()` must have been
-    /// initialized since the reservation was created.
-    pub unsafe fn seal_init(mut self, written: usize) -> Result<usize> {
-        let total = self.total(written)?;
-        if self.buf.end() != self.unwritten_start() {
-            return Err(Error::PendingWire);
-        }
-        // SAFETY: the caller initialized these bytes of `payload_uninit`,
-        // which starts at the committed end of `buf`.
-        unsafe { self.buf.commit(written)? };
         self.finish(total)
     }
 
@@ -398,10 +310,7 @@ mod tests {
         V6ShapedEncoder, V6UnshapedEncoder,
     };
 
-    /// `seal_init` over `payload_uninit` is byte-identical to `seal` over
-    /// `payload_mut` for first, prefixed, and short records. Mixing the two
-    /// fails closed, cancels the record, and leaves the encoder usable.
-    fn assert_seal_init_parity<E: RecordEncoder>(make: impl Fn(&Psk) -> E) {
+    fn assert_writable_parity<E: RecordEncoder>(make: impl Fn(&Psk) -> E) {
         let psk = Psk::new(b"0123456789abcdef").unwrap();
         let (mut a_enc, mut b_enc) = (make(&psk), make(&psk));
         let mut a = Buffer::new(V6_WIRE_CAP);
@@ -420,18 +329,16 @@ mod tests {
             let mut rec = b_enc
                 .reserve(&mut b, prefix, RecordSize::Stream(hint))
                 .unwrap();
-            rec.payload_uninit()[..msg.len()].write_copy_of_slice(msg);
-            // SAFETY: the preceding write initialized `msg.len()` bytes.
-            unsafe { rec.seal_init(msg.len()) }.unwrap();
+            rec.writable().put_slice(msg);
+            rec.seal(msg.len()).unwrap();
         }
         assert_eq!(a.filled(), b.filled());
 
         a.consume(a.len()).unwrap();
         let mut rec = a_enc.reserve(&mut a, &[], RecordSize::Stream(5)).unwrap();
         rec.payload_mut()[..5].copy_from_slice(b"hello");
-        assert!(rec.payload_uninit().is_empty());
-        // SAFETY: `payload_mut` initialized the payload.
-        assert_eq!(unsafe { rec.seal_init(5) }, Err(Error::PendingWire));
+        assert_eq!(rec.writable().remaining_mut(), 0);
+        drop(rec);
         assert!(a.is_empty(), "a failed seal cancels the record");
         let mut rec = a_enc.reserve(&mut a, &[], RecordSize::Stream(5)).unwrap();
         rec.payload_mut()[..5].copy_from_slice(b"hello");
@@ -440,9 +347,9 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "ring's AES-GCM is foreign code")]
-    fn v4_seal_init_parity() {
-        assert_seal_init_parity(|psk| {
+    #[cfg_attr(miri, ignore = "aws-lc-rs AES-GCM is foreign code")]
+    fn v4_writable_parity() {
+        assert_writable_parity(|psk| {
             V4Encoder::with_salt(
                 psk,
                 [7; SALT_LEN],
@@ -455,15 +362,15 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "ring's AES-GCM is foreign code")]
-    fn v6_unshaped_seal_init_parity() {
-        assert_seal_init_parity(|psk| V6UnshapedEncoder::with_salt(psk, [7; SALT_LEN]).unwrap());
+    #[cfg_attr(miri, ignore = "aws-lc-rs AES-GCM is foreign code")]
+    fn v6_unshaped_writable_parity() {
+        assert_writable_parity(|psk| V6UnshapedEncoder::with_salt(psk, [7; SALT_LEN]).unwrap());
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "ring's AES-GCM is foreign code")]
-    fn v6_shaped_seal_init_parity() {
-        assert_seal_init_parity(|psk| {
+    #[cfg_attr(miri, ignore = "aws-lc-rs AES-GCM is foreign code")]
+    fn v6_shaped_writable_parity() {
+        assert_writable_parity(|psk| {
             V6ShapedEncoder::with_salt(psk, [7; SALT_LEN], FixedClock::new(0)).unwrap()
         });
     }
@@ -471,37 +378,32 @@ mod tests {
     /// The raw codec has no AEAD, so this runs under Miri as well.
     #[cfg(feature = "unsafe-raw")]
     #[test]
-    fn v6_raw_seal_init_parity() {
-        assert_seal_init_parity(|_| crate::V6UnsafeRawEncoder::new());
+    fn v6_raw_writable_parity() {
+        assert_writable_parity(|_| crate::V6UnsafeRawEncoder::new());
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "ring's AES-GCM is foreign code")]
-    fn seal_requires_a_written_payload() {
-        let psk = Psk::new(b"0123456789abcdef").unwrap();
-        let mut encoder = V6UnshapedEncoder::with_salt(&psk, [7; SALT_LEN]).unwrap();
-        let mut out = Buffer::new(V6_WIRE_CAP);
-        let rec = encoder
-            .reserve(&mut out, &[], RecordSize::Stream(5))
-            .unwrap();
-        assert_eq!(rec.seal(5), Err(Error::PendingWire));
-        assert!(out.is_empty(), "a failed seal cancels the record");
-        encoder
-            .reserve(&mut out, &[], RecordSize::Stream(5))
-            .unwrap()
-            .seal(0)
-            .unwrap();
-        assert!(!out.is_empty());
+    fn growth_and_short_read_preserve_live_bytes() {
+        let mut buf = Buffer::empty(16);
+        buf.grow(8).unwrap();
+        buf.extend_from_slice(b"abcdefgh").unwrap();
+        buf.consume(6).unwrap();
+        assert_eq!(buf.grow(17), Err(Error::PayloadTooLarge));
+        buf.grow(16).unwrap();
+        buf.writable(10).unwrap().put_slice(b"ij");
+        assert_eq!(buf.filled(), b"ghij");
+        assert_eq!(buf.writable(12).unwrap().remaining_mut(), 12);
+        assert_eq!(buf.filled(), b"ghij");
     }
 
     #[test]
     fn failed_reservation_does_not_move_live_bytes() {
         let mut buf = Buffer::empty(16);
-        buf.replace_storage(Vec::with_capacity(8)).unwrap();
+        buf.grow(8).unwrap();
         buf.extend_from_slice(b"abcdefgh").unwrap();
         buf.consume(6).unwrap();
         let ptr = buf.filled().as_ptr();
-        assert!(buf.spare_capacity_mut(7).is_err());
+        assert!(buf.writable(7).is_err());
         assert_eq!(buf.filled().as_ptr(), ptr);
         assert_eq!(buf.filled(), b"gh");
     }
@@ -518,9 +420,9 @@ mod tests {
     #[test]
     fn spare_returns_entire_tail_not_min() {
         let mut buf = Buffer::new(64);
-        let spare = buf.spare_capacity_mut(2).unwrap();
-        assert!(spare.len() >= 2);
-        assert_eq!(spare.len(), 64);
+        let spare = buf.writable(2).unwrap();
+        assert!(spare.remaining_mut() >= 2);
+        assert_eq!(spare.remaining_mut(), 64);
     }
 
     #[test]
@@ -528,22 +430,16 @@ mod tests {
         let mut buf = Buffer::new(8);
         buf.extend_from_slice(b"abcd").unwrap();
         buf.consume(2).unwrap();
-        let spare = buf.spare_capacity_mut(1).unwrap();
-        assert_eq!(spare.len(), 4);
+        assert_eq!(buf.writable(1).unwrap().remaining_mut(), 4);
         assert_eq!(buf.filled(), b"cd");
     }
 
     #[test]
-    fn commit_rejects_past_writable_tail() {
+    fn writable_is_bounded_by_max() {
         let mut buf = Buffer::new(8);
         buf.extend_from_slice(b"ab").unwrap();
-        assert_eq!(
-            unsafe { buf.commit(7) },
-            Err(Error::BufferTooSmall {
-                needed: 9,
-                available: 8,
-            })
-        );
+        assert_eq!(buf.writable(1).unwrap().remaining_mut(), 6);
+        assert!(matches!(buf.writable(7), Err(Error::PayloadTooLarge)));
         assert_eq!(buf.filled(), b"ab");
     }
 
@@ -561,8 +457,8 @@ mod tests {
         assert_eq!(buf.filled(), b"ab");
         buf.consume(2).unwrap();
         assert!(buf.is_empty());
-        let spare = buf.spare_capacity_mut(1).unwrap();
-        assert_eq!(spare.len(), 8);
+        let spare = buf.writable(1).unwrap();
+        assert_eq!(spare.remaining_mut(), 8);
     }
 
     #[test]
@@ -592,14 +488,9 @@ mod tests {
     }
 
     #[test]
-    fn commit_init_advances_filled() {
+    fn writable_advances_filled() {
         let mut buf = Buffer::new(8);
-        let spare = buf.spare_capacity_mut(2).unwrap();
-        spare[..2].write_copy_of_slice(b"ab");
-        // SAFETY: the preceding write initialized two spare bytes.
-        unsafe {
-            buf.commit(2).unwrap();
-        }
+        buf.writable(2).unwrap().put_slice(b"ab");
         assert_eq!(buf.filled(), b"ab");
     }
 
@@ -612,12 +503,7 @@ mod tests {
         assert_eq!(buf.range_mut(0, 4), &[0u8; 4]);
         // Remaining record bytes commit without compaction or capacity errors.
         buf.extend_from_slice(b"abcd").unwrap();
-        let spare = buf.spare_uninit();
-        spare[..4].write_copy_of_slice(b"efgh");
-        // SAFETY: the preceding write initialized four spare bytes.
-        unsafe {
-            buf.commit(4).unwrap();
-        }
+        buf.writable(4).unwrap().put_slice(b"efgh");
         buf.reserve_zeroed(4).unwrap();
         assert_eq!(buf.end(), 16);
         assert_eq!(buf.filled(), b"\0\0\0\0abcdefgh\0\0\0\0");

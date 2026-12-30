@@ -60,7 +60,7 @@ async fn run() -> io::Result<()> {
     let flavors = std::env::var("SNELL_BENCH_FLAVOR").unwrap_or_else(|_| "v4,v6s,v6u".into());
     let counts = std::env::var("SNELL_BENCH_CONNECTIONS").unwrap_or_else(|_| "100,256".into());
     println!(
-        "phase,flavor,connections,role,elapsed_ms,rss_kib,leased_bytes,bursts,bytes,mib_per_s,p50_us,p99_us,idle_p50_ms,idle_p99_ms"
+        "phase,flavor,connections,role,elapsed_ms,rss_kib,bursts,bytes,mib_per_s,p50_us,p99_us,idle_p50_ms,idle_p99_ms"
     );
     for flavor in flavors.split(',') {
         if !["v4", "v6s", "v6u"].contains(&flavor) {
@@ -79,8 +79,8 @@ async fn run() -> io::Result<()> {
 
 async fn measure(flavor: &str, count: usize, duration: Duration) -> io::Result<()> {
     let echo = Process::start(&["--role=echo", &count.to_string()])?;
-    let mut server = Process::start(&["--role=server", flavor])?;
-    let mut client = Process::start(&["--role=client", flavor, &server.addr.to_string()])?;
+    let server = Process::start(&["--role=server", flavor])?;
+    let client = Process::start(&["--role=client", flavor, &server.addr.to_string()])?;
     let mut streams = Vec::with_capacity(count);
     for _ in 0..count {
         let stream = worker::socks5_connect(client.addr, echo.addr).await?;
@@ -135,10 +135,10 @@ async fn measure(flavor: &str, count: usize, duration: Duration) -> io::Result<(
         } else {
             "sample"
         };
-        for (role, process) in [("server", &mut server), ("client", &mut client)] {
-            let (rss, leased) = process.snapshot()?;
+        for (role, process) in [("server", &server), ("client", &client)] {
+            let rss = process.snapshot()?;
             println!(
-                "{phase},{flavor},{count},{role},{:.3},{rss},{leased},,,,,,,",
+                "{phase},{flavor},{count},{role},{:.3},{rss},,,,,,,",
                 start.elapsed().as_secs_f64() * 1000.0
             );
         }
@@ -160,7 +160,7 @@ async fn measure(flavor: &str, count: usize, duration: Duration) -> io::Result<(
     let quantile = |values: &[u64], pct: usize| values[(values.len() * pct).div_ceil(100) - 1];
     let bytes = latencies.len() * BURST_BYTES;
     println!(
-        "summary,{flavor},{count},driver,{:.3},,,{},{},{:.3},{},{},{:.3},{:.3}",
+        "summary,{flavor},{count},driver,{:.3},,{},{},{:.3},{},{},{:.3},{:.3}",
         duration.as_secs_f64() * 1000.0,
         latencies.len(),
         bytes,

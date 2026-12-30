@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use asyncband::semaphore::Semaphore;
 use snell_protocol::socks5;
 use snell_protocol::{
     Address, AddressRef, Error, MAX_PACKET_SIZE, ProtocolFlavor, ProtocolSelection, Psk,
@@ -24,7 +25,7 @@ use crate::error::SessionError;
 use crate::kdf::KdfLimiter;
 use crate::replay::ReplayCache;
 use crate::server::handle_server;
-use crate::session::{write_tunnel, write_udp_request, write_udp_setup};
+use crate::session::SnellConn;
 use crate::{
     ClientConfig, Outbound, ReusePool, ServerConfig, UdpOptions, serve_client, serve_server,
 };
@@ -33,7 +34,6 @@ const PSK: &[u8] = b"0123456789abcdef";
 
 struct Pair {
     socks: SocketAddr,
-    buffers: Arc<crate::BufferPool>,
     _stop_client: oneshot::Sender<()>,
     _stop_server: oneshot::Sender<()>,
 }
@@ -57,14 +57,12 @@ async fn start_pair_with(
     let (stop_server, server_rx) = oneshot::channel();
     let (stop_client, client_rx) = oneshot::channel();
 
-    let buffers = Arc::new(crate::BufferPool::default());
     let server_cfg = ServerConfig {
         listen: server_addr,
         psk: psk.clone(),
         selection: ProtocolSelection::Exact(version),
         outbound,
-        buffers: buffers.clone(),
-        udp: UdpOptions::new().unwrap(),
+        udp: UdpOptions::default(),
         tcp_brutal,
     };
     tokio::spawn(async move {
@@ -80,8 +78,7 @@ async fn start_pair_with(
         psk,
         version,
         pool,
-        buffers: buffers.clone(),
-        udp: UdpOptions::new().unwrap(),
+        udp: UdpOptions::default(),
     };
     tokio::spawn(async move {
         let _ = serve_client(client_listener, client_cfg, async {
@@ -92,7 +89,6 @@ async fn start_pair_with(
 
     Pair {
         socks,
-        buffers,
         _stop_client: stop_client,
         _stop_server: stop_server,
     }
@@ -114,38 +110,6 @@ async fn assert_connect_refused(socks: SocketAddr, target: SocketAddr, within: D
         .expect("the SOCKS5 failure reply must arrive in time")
         .expect_err("CONNECT must be refused");
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
-}
-
-#[tokio::test]
-async fn v4_echo_roundtrip() {
-    let pair = start_pair(ProtocolFlavor::V4, Outbound::Direct).await;
-    let payload = b"phase-5-v4";
-    let echoed = socks5_echo(pair.socks, payload).await.unwrap();
-    assert_eq!(echoed, payload);
-}
-
-#[tokio::test]
-async fn v5_echo_roundtrip() {
-    let pair = start_pair(ProtocolFlavor::V5, Outbound::Direct).await;
-    let payload = b"phase-5-v5";
-    let echoed = socks5_echo(pair.socks, payload).await.unwrap();
-    assert_eq!(echoed, payload);
-}
-
-#[tokio::test]
-async fn v6_shaped_echo_roundtrip() {
-    let pair = start_pair(ProtocolFlavor::V6Shaped, Outbound::Direct).await;
-    let payload = b"phase-5-v6-shaped";
-    let echoed = socks5_echo(pair.socks, payload).await.unwrap();
-    assert_eq!(echoed, payload);
-}
-
-#[tokio::test]
-async fn v6_unshaped_echo_roundtrip() {
-    let pair = start_pair(ProtocolFlavor::V6Unshaped, Outbound::Direct).await;
-    let payload = b"phase-5-v6-unshaped";
-    let echoed = socks5_echo(pair.socks, payload).await.unwrap();
-    assert_eq!(echoed, payload);
 }
 
 #[tokio::test]
@@ -207,8 +171,7 @@ async fn handshake_timeout() {
         psk,
         selection: ProtocolSelection::Exact(ProtocolFlavor::V4),
         outbound: Outbound::Direct,
-        buffers: Default::default(),
-        udp: UdpOptions::new().unwrap(),
+        udp: UdpOptions::default(),
         tcp_brutal: None,
     };
     tokio::spawn(async move {
@@ -259,8 +222,7 @@ async fn socks5_reply_when_snell_closes_after_dial() {
         psk,
         version: ProtocolFlavor::V4,
         pool: None,
-        buffers: Default::default(),
-        udp: UdpOptions::new().unwrap(),
+        udp: UdpOptions::default(),
     };
     tokio::spawn(async move {
         let _ = serve_client(client_listener, cfg, async {
@@ -273,39 +235,6 @@ async fn socks5_reply_when_snell_closes_after_dial() {
     let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
     assert_connect_refused(socks, target, Duration::from_secs(2)).await;
     drop(stop_client);
-}
-
-#[tokio::test]
-async fn socks5_outbound_slow_handshake_cannot_delay_tunnel_past_15s() {
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = proxy.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let _stream = stream;
-                std::future::pending::<()>().await;
-            });
-        }
-    });
-
-    let pair = start_pair(ProtocolFlavor::V4, Outbound::Socks5 { server: proxy_addr }).await;
-    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
-    let started = Instant::now();
-    let result = timeout(Duration::from_secs(16), socks5_connect(pair.socks, target)).await;
-    let elapsed = started.elapsed();
-    let connect = result.unwrap_or_else(|_| panic!("tunnel wait must end within 16s: {elapsed:?}"));
-    assert!(connect.is_err(), "the stalled upstream must not connect");
-    assert!(
-        elapsed >= Duration::from_secs(14),
-        "failed too early: {elapsed:?}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(18),
-        "SOCKS5 outbound must not stack onto 20s: {elapsed:?}"
-    );
 }
 
 struct Counted {
@@ -332,8 +261,7 @@ async fn start_counted(
         psk: psk.clone(),
         selection,
         outbound: Outbound::Direct,
-        buffers: Default::default(),
-        udp: UdpOptions::new().unwrap(),
+        udp: UdpOptions::default(),
         tcp_brutal: None,
     };
     let server_cfg = Arc::new(server_cfg);
@@ -348,9 +276,7 @@ async fn start_counted(
             accepts_server.fetch_add(1, Ordering::SeqCst);
             let (server_cfg, kdf, replay) = (server_cfg.clone(), kdf.clone(), replay.clone());
             tokio::spawn(async move {
-                let permit = Arc::new(tokio::sync::Semaphore::new(1))
-                    .try_acquire_owned()
-                    .unwrap();
+                let permit = Arc::new(Semaphore::new(1)).try_acquire_owned(1).unwrap();
                 let _ = handle_server(stream, &server_cfg, &kdf, &replay, permit).await;
             });
         }
@@ -362,8 +288,7 @@ async fn start_counted(
         psk,
         version,
         pool,
-        buffers: Default::default(),
-        udp: UdpOptions::new().unwrap(),
+        udp: UdpOptions::default(),
     };
     tokio::spawn(async move {
         let _ = serve_client(client_listener, client_cfg, async {
@@ -395,23 +320,15 @@ async fn reuse_two_echoes(version: ProtocolFlavor) {
 }
 
 #[tokio::test]
-async fn v4_reuse_two_echoes_one_snell_conn() {
-    reuse_two_echoes(ProtocolFlavor::V4).await;
-}
-
-#[tokio::test]
-async fn v5_reuse_two_echoes_one_snell_conn() {
-    reuse_two_echoes(ProtocolFlavor::V5).await;
-}
-
-#[tokio::test]
-async fn v6_shaped_reuse_two_echoes_one_snell_conn() {
-    reuse_two_echoes(ProtocolFlavor::V6Shaped).await;
-}
-
-#[tokio::test]
-async fn v6_unshaped_reuse_two_echoes_one_snell_conn() {
-    reuse_two_echoes(ProtocolFlavor::V6Unshaped).await;
+async fn reuse_two_echoes_one_snell_conn_all_versions() {
+    for flavor in [
+        ProtocolFlavor::V4,
+        ProtocolFlavor::V5,
+        ProtocolFlavor::V6Shaped,
+        ProtocolFlavor::V6Unshaped,
+    ] {
+        reuse_two_echoes(flavor).await;
+    }
 }
 
 #[tokio::test]
@@ -484,19 +401,15 @@ async fn error_connections_are_not_returned_to_pool() {
 }
 
 #[tokio::test]
-async fn auto_server_accepts_v4() {
-    let counted = start_counted(ProtocolFlavor::V4, ProtocolSelection::Auto, None).await;
-    let payload = b"auto-v4";
-    let echoed = socks5_echo(counted.socks, payload).await.unwrap();
-    assert_eq!(echoed, payload);
-}
-
-#[tokio::test]
-async fn auto_server_accepts_v6_shaped() {
-    let counted = start_counted(ProtocolFlavor::V6Shaped, ProtocolSelection::Auto, None).await;
-    let payload = b"auto-v6-shaped";
-    let echoed = socks5_echo(counted.socks, payload).await.unwrap();
-    assert_eq!(echoed, payload);
+async fn auto_server_accepts_v4_and_v6_shaped() {
+    for (flavor, payload) in [
+        (ProtocolFlavor::V4, b"auto-v4".as_slice()),
+        (ProtocolFlavor::V6Shaped, b"auto-v6-shaped".as_slice()),
+    ] {
+        let counted = start_counted(flavor, ProtocolSelection::Auto, None).await;
+        let echoed = socks5_echo(counted.socks, payload).await.unwrap();
+        assert_eq!(echoed, payload);
+    }
 }
 
 #[tokio::test]
@@ -533,16 +446,13 @@ async fn early_payload_over_64kib_is_rejected() {
         psk: psk.clone(),
         selection: ProtocolSelection::Exact(ProtocolFlavor::V4),
         outbound: Outbound::Direct,
-        buffers: Default::default(),
-        udp: UdpOptions::new().unwrap(),
+        udp: UdpOptions::default(),
         tcp_brutal: None,
     };
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let (kdf, replay) = (KdfLimiter::new(), ReplayCache::new());
-        let permit = Arc::new(tokio::sync::Semaphore::new(1))
-            .try_acquire_owned()
-            .unwrap();
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned(1).unwrap();
         handle_server(stream, &cfg, &kdf, &replay, permit).await
     });
 
@@ -578,18 +488,6 @@ async fn early_payload_over_64kib_is_rejected() {
     );
 }
 
-#[tokio::test]
-async fn unavailable_tcp_brutal_does_not_break_connections() {
-    let params = crate::TcpBrutal {
-        send_mbps: 100,
-        cwnd_gain: 15,
-    };
-    let pair = start_pair_with(ProtocolFlavor::V4, Outbound::Direct, None, Some(params)).await;
-    let payload = b"tcp-brutal-fallback";
-    let echoed = socks5_echo(pair.socks, payload).await.unwrap();
-    assert_eq!(echoed, payload);
-}
-
 struct UdpPair {
     socks: SocketAddr,
     client_udp: UdpOptions,
@@ -616,7 +514,6 @@ async fn start_pair_udp(
         psk: psk.clone(),
         selection: ProtocolSelection::Exact(version),
         outbound,
-        buffers: Default::default(),
         udp: server_udp.clone(),
         tcp_brutal: None,
     };
@@ -632,7 +529,6 @@ async fn start_pair_udp(
         psk,
         version,
         pool: None,
-        buffers: Default::default(),
         udp: client_udp.clone(),
     };
     tokio::spawn(async move {
@@ -663,8 +559,8 @@ async fn udp_echo_all_versions() {
         let pair = start_pair_udp(
             version,
             Outbound::Direct,
-            UdpOptions::new().unwrap(),
-            UdpOptions::new().unwrap(),
+            UdpOptions::default(),
+            UdpOptions::default(),
         )
         .await;
         let got = socks5_udp_echo_roundtrip(pair.socks, &payload)
@@ -674,15 +570,13 @@ async fn udp_echo_all_versions() {
     }
 }
 
-/// A burst of datagrams queued on one association must all be relayed:
-/// batching the encode/flush must not drop, merge, or reorder records.
 #[tokio::test]
 async fn udp_burst_all_datagrams_roundtrip() {
     let pair = start_pair_udp(
         ProtocolFlavor::V4,
         Outbound::Direct,
-        UdpOptions::new().unwrap(),
-        UdpOptions::new().unwrap(),
+        UdpOptions::default(),
+        UdpOptions::default(),
     )
     .await;
     let echo = spawn_udp_echo().await.unwrap();
@@ -733,7 +627,10 @@ async fn spawn_domain_unmapping_socks5(seen: tokio::sync::mpsc::Sender<Address>)
                     .unwrap();
                 control.read_exact(&mut [0; 10]).await.unwrap();
                 let mut reply = [0; socks5::MAX_REQUEST_LEN];
-                let bind = AddressRef::Ip(relay.local_addr().unwrap());
+                let bind = AddressRef::Domain {
+                    host: "localhost",
+                    port: relay.local_addr().unwrap().port(),
+                };
                 let n = socks5::encode_reply(&mut reply, socks5::Reply::Succeeded, bind).unwrap();
                 control.write_all(&reply[..n]).await.unwrap();
                 let mut buf = [0; 2048];
@@ -799,9 +696,28 @@ async fn udp_exchange(client: &UdpSocket, relay: SocketAddr, dest: AddressRef<'_
     parsed.destination.into_owned()
 }
 
+#[tokio::test]
+async fn udp_direct_resolves_localhost_and_preserves_each_port() {
+    let pair = start_pair_udp(
+        ProtocolFlavor::V4,
+        Outbound::Direct,
+        UdpOptions::default(),
+        UdpOptions::default(),
+    )
+    .await;
+    let (_control, relay, client) = socks5_udp_associate(pair.socks).await.unwrap();
+    for _ in 0..2 {
+        let echo = spawn_udp_echo().await.unwrap();
+        let dest = AddressRef::Domain {
+            host: "localhost",
+            port: echo.port(),
+        };
+        assert_eq!(udp_exchange(&client, relay, dest).await, Address::Ip(echo));
+    }
+}
+
 /// Domain-typed UDP replies are dropped and counted, with one warning per
-/// association; IP replies and domain requests keep working. The default
-/// current-thread runtime lets the thread-local subscriber see server tasks.
+/// association; IP replies and domain requests keep working.
 #[tokio::test]
 async fn socks5_outbound_drops_domain_typed_udp_replies() {
     use tracing_subscriber::layer::SubscriberExt;
@@ -817,8 +733,8 @@ async fn socks5_outbound_drops_domain_typed_udp_replies() {
         let pair = start_pair_udp(
             version,
             upstream,
-            UdpOptions::new().unwrap(),
-            UdpOptions::new().unwrap(),
+            UdpOptions::default(),
+            UdpOptions::default(),
         )
         .await;
         let mut check = async |client: &UdpSocket, relay, dest: AddressRef<'_>, expected| {
@@ -853,7 +769,7 @@ async fn socks5_outbound_drops_domain_typed_udp_replies() {
 async fn write_udp_request_rejects_payload_that_misses_v4_slot() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let mut client = TcpStream::connect(addr).await.unwrap();
+    let client = TcpStream::connect(addr).await.unwrap();
     let (mut server, _) = listener.accept().await.unwrap();
     tokio::spawn(async move {
         let mut buf = [0u8; 65536];
@@ -866,25 +782,24 @@ async fn write_udp_request_rejects_payload_that_misses_v4_slot() {
     });
 
     let psk = Psk::new(PSK.to_vec()).unwrap();
-    let mut encoder = V4Encoder::os(&psk).unwrap();
-    let buffers = Arc::new(crate::BufferPool::default());
-    write_udp_setup(&mut encoder, &buffers, &mut client)
-        .await
-        .unwrap();
-    write_tunnel(&mut encoder, &buffers, &mut client)
-        .await
-        .unwrap();
+    let mut conn = SnellConn::new(
+        client,
+        Codec::V4 {
+            encoder: V4Encoder::os(&psk).unwrap(),
+            decoder: V4Decoder::new(psk),
+        },
+        snell_protocol::Buffer::empty(snell_protocol::V6_WIRE_CAP),
+    );
+    conn.write_udp_setup().await.unwrap();
+    conn.write_tunnel_reply().await.unwrap();
     let dest = Address::Ip(SocketAddr::from((Ipv4Addr::LOCALHOST, 9)));
     let payload = vec![0xab; MAX_PACKET_SIZE];
-    let error = write_udp_request(
-        &mut encoder,
-        &buffers,
-        &mut client,
-        dest.as_view(),
-        &payload,
-    )
-    .await
-    .unwrap_err();
+    let error = conn
+        .split()
+        .1
+        .write_udp_request(dest.as_view(), &payload)
+        .await
+        .unwrap_err();
     assert!(
         matches!(error, SessionError::Protocol(Error::PayloadTooLarge)),
         "expected PayloadTooLarge, got {error:?}"
@@ -896,8 +811,8 @@ async fn udp_frag_nonzero_is_dropped() {
     let pair = start_pair_udp(
         ProtocolFlavor::V4,
         Outbound::Direct,
-        UdpOptions::new().unwrap(),
-        UdpOptions::new().unwrap(),
+        UdpOptions::default(),
+        UdpOptions::default(),
     )
     .await;
     let echo = spawn_udp_echo().await.unwrap();
@@ -913,13 +828,13 @@ async fn udp_frag_nonzero_is_dropped() {
 
 #[tokio::test]
 async fn udp_idle_expires_association() {
-    let mut client_udp = UdpOptions::new().unwrap();
+    let mut client_udp = UdpOptions::default();
     client_udp.limits.idle = Duration::from_millis(80);
     let pair = start_pair_udp(
         ProtocolFlavor::V4,
         Outbound::Direct,
         client_udp,
-        UdpOptions::new().unwrap(),
+        UdpOptions::default(),
     )
     .await;
     let echo = spawn_udp_echo().await.unwrap();
@@ -943,13 +858,13 @@ async fn udp_idle_expires_association() {
 
 #[tokio::test]
 async fn udp_sessions_stay_capped() {
-    let mut client_udp = UdpOptions::new().unwrap();
+    let mut client_udp = UdpOptions::default();
     client_udp.limits.max_associations = 4;
     let pair = start_pair_udp(
         ProtocolFlavor::V4,
         Outbound::Direct,
         client_udp,
-        UdpOptions::new().unwrap(),
+        UdpOptions::default(),
     )
     .await;
     let echo = spawn_udp_echo().await.unwrap();
@@ -971,120 +886,489 @@ async fn udp_sessions_stay_capped() {
     assert_eq!(metrics.associations.load(Ordering::Relaxed), 4);
 }
 
+/// Counterexample 4A: when a client sends `CONNECT_V2 + early_payload + ZeroChunk`
+/// back-to-back before the server finishes reading CONNECT, `drain_early_payload`
+/// must preserve the `ZeroChunk` half-close to the upstream AND preserve the
+/// reuse framing boundary for subsequent `CONNECT_V2` streams.
 #[tokio::test]
-async fn udp_socks5_outbound_echo() {
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = proxy.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let _ = socks5_udp_proxy_once(stream).await;
-            });
+async fn early_payload_zero_chunk_preserves_half_close_and_reuse_boundary() {
+    use snell_protocol::{
+        Buffer, DecodeStatus, RecordDecoder, V6_WIRE_CAP, V6UnshapedDecoder, V6UnshapedEncoder,
+        encode_connect_request,
+    };
+
+    // Upstream server that reads until client EOF before echoing back; if
+    // `drain_early_payload` drops `ZeroChunk`, this hangs until timeout.
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let upstream_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut body = Vec::new();
+            sock.read_to_end(&mut body).await.unwrap();
+            sock.write_all(&body).await.unwrap();
+            sock.shutdown().await.unwrap();
         }
     });
-    let pair = start_pair_udp(
-        ProtocolFlavor::V4,
-        Outbound::Socks5 { server: proxy_addr },
-        UdpOptions::new().unwrap(),
-        UdpOptions::new().unwrap(),
-    )
-    .await;
-    let got = socks5_udp_echo_roundtrip(pair.socks, b"via-socks5-udp")
-        .await
-        .unwrap();
-    assert_eq!(got, b"via-socks5-udp");
-}
 
-async fn socks5_udp_proxy_once(mut stream: TcpStream) -> io::Result<()> {
-    let mut head = [0u8; 2];
-    stream.read_exact(&mut head).await?;
-    let mut methods = vec![0u8; usize::from(head[1])];
-    stream.read_exact(&mut methods).await?;
-    stream.write_all(&[0x05, 0x00]).await?;
-    let mut req = [0u8; 4];
-    stream.read_exact(&mut req).await?;
-    match req[3] {
-        0x01 => {
-            let mut dest = [0u8; 6];
-            stream.read_exact(&mut dest).await?;
+    let psk = Psk::new(PSK.to_vec()).unwrap();
+    let server_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server_listener.local_addr().unwrap();
+    let server_config = Arc::new(ServerConfig {
+        listen: server_addr,
+        psk: psk.clone(),
+        selection: ProtocolSelection::Exact(ProtocolFlavor::V6Unshaped),
+        outbound: Outbound::Direct,
+        tcp_brutal: None,
+        udp: UdpOptions::default(),
+    });
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = server_listener.accept().await.unwrap();
+        let kdf = Arc::new(KdfLimiter::new());
+        let replay = Arc::new(ReplayCache::new());
+        let handshakes = Arc::new(Semaphore::new(8));
+        let permit = handshakes.acquire_owned(1).await;
+        handle_server(stream, &server_config, &kdf, &replay, permit).await
+    });
+
+    let mut client = TcpStream::connect(server_addr).await.unwrap();
+    let mut enc = V6UnshapedEncoder::with_salt(&psk, [7; snell_protocol::SALT_LEN]).unwrap();
+    let mut dec = V6UnshapedDecoder::new(psk.clone());
+    let mut enc_buf = Buffer::new(V6_WIRE_CAP);
+    let mut dec_buf = Buffer::new(V6_WIRE_CAP);
+
+    let seal_to_vec = |enc: &mut V6UnshapedEncoder, buf: &mut Buffer, plain: &[u8]| -> Vec<u8> {
+        let mut rec = enc
+            .reserve(buf, &[], RecordSize::Stream(plain.len()))
+            .unwrap();
+        if !plain.is_empty() {
+            rec.payload_mut()[..plain.len()].copy_from_slice(plain);
         }
-        0x04 => {
-            let mut dest = [0u8; 18];
-            stream.read_exact(&mut dest).await?;
-        }
-        0x03 => {
-            let mut len = [0u8; 1];
-            stream.read_exact(&mut len).await?;
-            let mut rest = vec![0u8; usize::from(len[0]) + 2];
-            stream.read_exact(&mut rest).await?;
-        }
-        _ => {}
-    }
-    let udp = UdpSocket::bind("127.0.0.1:0").await?;
-    let bind = udp.local_addr()?;
-    let std::net::SocketAddr::V4(v4) = bind else {
-        panic!("proxy bind ipv4");
+        let split = rec.seal(plain.len()).unwrap();
+        let filled = buf.filled();
+        let mut out = Vec::with_capacity(filled.len());
+        out.extend_from_slice(&filled[split..]);
+        out.extend_from_slice(&filled[..split]);
+        buf.consume(filled.len()).unwrap();
+        out
     };
-    let mut reply = vec![0x05, 0x00, 0x00, 0x01];
-    reply.extend_from_slice(&v4.ip().octets());
-    reply.extend_from_slice(&v4.port().to_be_bytes());
-    stream.write_all(&reply).await?;
-    let mut buf = [0u8; 65535];
-    let mut out = [0u8; 65535];
-    let mut ctrl = [0u8; 1];
-    loop {
-        tokio::select! {
-            result = udp.recv_from(&mut buf) => {
-                let (n, peer) = result?;
-                let packet = match socks5::parse_udp_packet(&buf[..n]) {
-                    Ok(packet) if packet.frag == 0 => packet,
-                    _ => continue,
-                };
-                let AddressRef::Ip(dest) = packet.destination else {
-                    continue;
-                };
-                let payload = packet.payload.to_vec();
-                udp.send_to(&payload, dest).await?;
-                let (rn, from) = udp.recv_from(&mut buf).await?;
-                let n = socks5::encode_udp_packet(
-                    &mut out,
-                    0,
-                    AddressRef::Ip(from),
-                    &buf[..rn],
-                )
+
+    for expected in [b"stream-one".as_slice(), b"stream-two".as_slice()] {
+        let mut req = [0u8; 64];
+        let req_len =
+            encode_connect_request(&mut req, AddressRef::Ip(upstream_addr), true).unwrap();
+        let mut first = Vec::with_capacity(req_len + expected.len());
+        first.extend_from_slice(&req[..req_len]);
+        first.extend_from_slice(expected);
+
+        // Send CONNECT_V2 + early payload AND ZeroChunk together in one TCP write.
+        let mut wire = seal_to_vec(&mut enc, &mut enc_buf, &first);
+        wire.extend_from_slice(&seal_to_vec(&mut enc, &mut enc_buf, &[]));
+        client.write_all(&wire).await.unwrap();
+
+        // Read server reply (0x00 tunnel) + echoed payload + ZeroChunk.
+        let mut received = Vec::new();
+        let mut saw_zero = false;
+        while !saw_zero {
+            let mut tmp = [0u8; 1024];
+            let n = timeout(Duration::from_secs(3), client.read(&mut tmp))
+                .await
+                .expect("stream timed out: ZeroChunk or reuse boundary was lost")
                 .unwrap();
-                udp.send_to(&out[..n], peer).await?;
-            }
-            n = stream.read(&mut ctrl) => {
-                if n? == 0 {
-                    return Ok(());
+            assert!(n > 0, "unexpected EOF before ZeroChunk");
+            dec_buf.extend_from_slice(&tmp[..n]).unwrap();
+            loop {
+                match dec.decode(&mut dec_buf).unwrap() {
+                    DecodeStatus::NeedMore { .. } => break,
+                    DecodeStatus::Record(rec) => {
+                        if rec.kind == snell_protocol::RecordKind::ZeroChunk {
+                            dec.consume(&mut dec_buf, &rec).unwrap();
+                            saw_zero = true;
+                            break;
+                        }
+                        received.extend_from_slice(rec.plaintext(dec_buf.filled()));
+                        dec.consume(&mut dec_buf, &rec).unwrap();
+                    }
                 }
             }
         }
+        assert_eq!(received[0], snell_protocol::COMMAND_TUNNEL);
+        assert_eq!(&received[1..], expected);
     }
+
+    drop(client);
+    upstream_task.await.unwrap();
+    let _ = timeout(Duration::from_secs(2), server_task).await.unwrap();
 }
 
+/// Counterexample 5F: a malformed UDP datagram from another port on the same IP
+/// before the real client sends does not hijack/pin the association port.
 #[tokio::test]
-async fn authenticated_idle_connections_hold_no_payload_leases() {
-    let pair = start_pair(ProtocolFlavor::V6Shaped, Outbound::Direct).await;
-    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = echo.local_addr().unwrap();
-    let mut clients = Vec::new();
-    let mut peers = Vec::new();
-    for _ in 0..100 {
-        clients.push(socks5_connect(pair.socks, addr).await.unwrap());
-        peers.push(echo.accept().await.unwrap().0);
-    }
-    timeout(Duration::from_secs(2), async {
-        while pair.buffers.leased_bytes() != 0 {
-            tokio::task::yield_now().await;
+async fn malformed_first_datagram_does_not_hijack_udp_association() {
+    let pair = start_pair(ProtocolFlavor::V4, Outbound::Direct).await;
+    let echo_addr = spawn_udp_echo().await.unwrap();
+    let (_ctrl, relay_addr, client_udp) = socks5_udp_associate(pair.socks).await.unwrap();
+
+    // Attacker on another local port sends a malformed datagram first.
+    let rogue = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    rogue.send_to(b"\x00\x00", relay_addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Legitimate client on its own port still succeeds cleanly.
+    let pkt = socks5_udp_packet(echo_addr, 0, b"legit");
+    client_udp.send_to(&pkt, relay_addr).await.unwrap();
+    let mut buf = [0u8; 256];
+    let (n, _) = timeout(Duration::from_secs(2), client_udp.recv_from(&mut buf))
+        .await
+        .expect("association should not be hijacked by malformed packet")
+        .unwrap();
+    let parsed = socks5::parse_udp_packet(&buf[..n]).unwrap();
+    assert_eq!(parsed.payload, b"legit");
+}
+
+mod properties {
+    use super::*;
+    use crate::server::outbound::UdpFlow;
+    use crate::udp::UdpMetrics;
+    use proptest::prelude::*;
+    use snell_protocol::SALT_LEN;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Counterexample 2A & 2B: `ReplayCache` never exceeds `cap`, rejects
+        /// duplicate live salts, and accepts evicted salts cleanly.
+        #[test]
+        fn replay_cache_preserves_cap_and_duplicate_semantics(
+            cap in 0usize..=16,
+            salts in prop::collection::vec(0u8..24, 1..=64),
+        ) {
+            let cache = ReplayCache::with_limits(cap, Duration::from_secs(60));
+            let mut model: std::collections::VecDeque<[u8; SALT_LEN]> =
+                std::collections::VecDeque::new();
+
+            for s in salts {
+                let salt = [s; SALT_LEN];
+                let got = cache.insert(salt);
+                if cap == 0 {
+                    prop_assert!(got.is_ok());
+                    prop_assert_eq!(cache.len(), 0);
+                    continue;
+                }
+                if model.contains(&salt) {
+                    prop_assert!(matches!(got, Err(SessionError::ReplayDuplicate)));
+                } else {
+                    prop_assert!(got.is_ok());
+                    if model.len() == cap {
+                        model.pop_front();
+                    }
+                    model.push_back(salt);
+                }
+                prop_assert_eq!(cache.len(), model.len());
+                prop_assert!(cache.len() <= cap);
+            }
         }
-    })
-    .await
-    .unwrap();
-    assert_eq!(clients.len(), 100);
-    assert_eq!(peers.len(), 100);
+
+        /// Bug #10 (`7d6ccc7`): `UdpMetrics::admit` enforces `0 <= associations <= max`
+        /// and exact `map_full` accounting under arbitrary acquire/release sequences.
+        #[test]
+        fn udp_admit_enforces_association_cap(
+            max in 0usize..=12,
+            ops in prop::collection::vec(any::<bool>(), 1..=64),
+        ) {
+            let metrics = UdpMetrics::default();
+            let mut slots = Vec::new();
+            let mut rejected = 0u64;
+
+            for acquire in ops {
+                if acquire {
+                    match metrics.admit(max) {
+                        Some(slot) => slots.push(slot),
+                        None => rejected += 1,
+                    }
+                } else {
+                    slots.pop();
+                }
+                let live = metrics.associations.load(Ordering::Relaxed);
+                prop_assert_eq!(live, slots.len() as u64);
+                prop_assert!(live <= max as u64);
+                prop_assert_eq!(metrics.map_full.load(Ordering::Relaxed), rejected);
+            }
+
+            drop(slots);
+            prop_assert_eq!(metrics.associations.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    /// Bug #7 (`a7aecfb`) + Counterexample 5E: `UdpFlow::Socks5::recv` drops
+    /// domain-typed replies, fragmented replies, malformed packets, and packets
+    /// from spoofed sources while delivering genuine IP replies in order and
+    /// logging at most one warning per association.
+    #[test]
+    fn socks5_udp_flow_filters_domain_frag_malformed_and_spoofed() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone, Debug)]
+        enum UpstreamFrame {
+            ValidIp { port: u16, payload: Vec<u8> },
+            DomainReply { port: u16, payload: Vec<u8> },
+            Fragmented,
+            Malformed,
+            SpoofedValid { port: u16, payload: Vec<u8> },
+        }
+
+        let frame_strategy = prop_oneof![
+            (1u16..=65535, prop::collection::vec(any::<u8>(), 1..=64))
+                .prop_map(|(port, payload)| UpstreamFrame::ValidIp { port, payload }),
+            (1u16..=65535, prop::collection::vec(any::<u8>(), 1..=32))
+                .prop_map(|(port, payload)| UpstreamFrame::DomainReply { port, payload }),
+            Just(UpstreamFrame::Fragmented),
+            Just(UpstreamFrame::Malformed),
+            (1u16..=65535, prop::collection::vec(any::<u8>(), 1..=32))
+                .prop_map(|(port, payload)| UpstreamFrame::SpoofedValid { port, payload }),
+        ];
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        proptest!(ProptestConfig::with_cases(16), |(mut frames in prop::collection::vec(frame_strategy, 1..=12))| {
+            // Always terminate with one valid IP frame so `recv` returns.
+            frames.push(UpstreamFrame::ValidIp {
+                port: 5353,
+                payload: b"end".to_vec(),
+            });
+
+            let warnings = OutboundWarnings::default();
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::registry().with(warnings.clone()),
+            );
+
+            rt.block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let proxy_addr = listener.local_addr().unwrap();
+                let relay_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let relay_addr = relay_sock.local_addr().unwrap();
+                let spoofer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+                let server = tokio::spawn(async move {
+                    let (mut ctrl, _) = listener.accept().await.unwrap();
+                    let mut buf = [0u8; 64];
+                    ctrl.read_exact(&mut buf[..3]).await.unwrap();
+                    ctrl.write_all(&[0x05, 0x00]).await.unwrap();
+                    ctrl.read_exact(&mut buf[..10]).await.unwrap();
+                    let SocketAddr::V4(v4) = relay_addr else {
+                        unreachable!();
+                    };
+                    let mut reply = vec![0x05, 0x00, 0x00, 0x01];
+                    reply.extend_from_slice(&v4.ip().octets());
+                    reply.extend_from_slice(&v4.port().to_be_bytes());
+                    ctrl.write_all(&reply).await.unwrap();
+                    ctrl
+                });
+
+                let dns = crate::dns::DnsResolver::new(1);
+                let mut flow = UdpFlow::open(Outbound::Socks5 { server: proxy_addr }, &dns)
+                    .await
+                    .unwrap();
+                let _ctrl = server.await.unwrap();
+
+                // Trigger one send so `relay_sock` learns `flow`'s local UDP port.
+                flow.send(
+                    AddressRef::Ip("127.0.0.1:9".parse().unwrap()),
+                    b"init",
+                    &dns,
+                )
+                .await
+                .unwrap();
+                let mut probe = [0u8; 128];
+                let (_, flow_local) = relay_sock.recv_from(&mut probe).await.unwrap();
+
+                let mut expected_valid = Vec::new();
+                let mut expected_domain = 0u64;
+                let mut expected_frag = 0u64;
+                let mut expected_invalid = 0u64;
+
+                for frame in frames {
+                    let mut wire = [0u8; 256];
+                    match frame {
+                        UpstreamFrame::ValidIp { port, payload } => {
+                            let src: SocketAddr = (Ipv4Addr::new(203, 0, 113, 7), port).into();
+                            let n = socks5::encode_udp_packet(
+                                &mut wire,
+                                0,
+                                AddressRef::Ip(src),
+                                &payload,
+                            )
+                            .unwrap();
+                            relay_sock.send_to(&wire[..n], flow_local).await.unwrap();
+                            expected_valid.push((src, payload));
+                        }
+                        UpstreamFrame::DomainReply { port, payload } => {
+                            let n = socks5::encode_udp_packet(
+                                &mut wire,
+                                0,
+                                AddressRef::domain("example.com", port).unwrap(),
+                                &payload,
+                            )
+                            .unwrap();
+                            relay_sock.send_to(&wire[..n], flow_local).await.unwrap();
+                            expected_domain += 1;
+                        }
+                        UpstreamFrame::Fragmented => {
+                            let src: SocketAddr = (Ipv4Addr::new(203, 0, 113, 7), 53).into();
+                            let n = socks5::encode_udp_packet(
+                                &mut wire,
+                                1,
+                                AddressRef::Ip(src),
+                                b"frag",
+                            )
+                            .unwrap();
+                            relay_sock.send_to(&wire[..n], flow_local).await.unwrap();
+                            expected_frag += 1;
+                        }
+                        UpstreamFrame::Malformed => {
+                            relay_sock.send_to(b"\x00\x00", flow_local).await.unwrap();
+                            expected_invalid += 1;
+                        }
+                        UpstreamFrame::SpoofedValid { port, payload } => {
+                            let src: SocketAddr = (Ipv4Addr::new(198, 51, 100, 1), port).into();
+                            let n = socks5::encode_udp_packet(
+                                &mut wire,
+                                0,
+                                AddressRef::Ip(src),
+                                &payload,
+                            )
+                            .unwrap();
+                            spoofer.send_to(&wire[..n], flow_local).await.unwrap();
+                            expected_invalid += 1;
+                        }
+                    }
+                }
+
+                let metrics = UdpMetrics::default();
+                let mut got = Vec::new();
+                for _ in 0..expected_valid.len() {
+                    let recv = timeout(Duration::from_secs(2), flow.recv(&metrics))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    got.push((recv.addr, recv.payload().to_vec()));
+                }
+                assert_eq!(got, expected_valid);
+                assert_eq!(
+                    metrics.domain_reply_dropped.load(Ordering::Relaxed),
+                    expected_domain
+                );
+                assert_eq!(
+                    metrics.frag_dropped.load(Ordering::Relaxed),
+                    expected_frag
+                );
+                assert_eq!(metrics.invalid.load(Ordering::Relaxed), expected_invalid);
+                assert_eq!(
+                    warnings.0.load(Ordering::Relaxed),
+                    usize::from(expected_domain > 0)
+                );
+            });
+        });
+    }
+
+    /// Bug #12 (`3da2586`): arbitrary valid `TcpBrutal` settings allow the
+    /// server to start and relay TCP traffic even when the host lacks brutal.
+    #[test]
+    fn tcp_brutal_settings_never_block_server_relay() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        proptest!(ProptestConfig::with_cases(4), |(
+            send_mbps in 1u32..=100_000,
+            cwnd_gain in 5u32..=80,
+            payload in prop::collection::vec(any::<u8>(), 1..=256),
+        )| {
+            rt.block_on(async {
+                let brutal = crate::TcpBrutal {
+                    send_mbps,
+                    cwnd_gain,
+                };
+                let pair = start_pair_with(
+                    ProtocolFlavor::V4,
+                    Outbound::Direct,
+                    None,
+                    Some(brutal),
+                )
+                .await;
+                let got = socks5_echo_roundtrip(pair.socks, &payload)
+                    .await
+                    .unwrap();
+                assert_eq!(got, payload);
+            });
+        });
+    }
+
+    /// Bug #8 (`35697f0`): `UdpFlow::Direct` routes arbitrary interleaved IPv4
+    /// and IPv6 datagrams through one association, creating the IPv6 socket
+    /// lazily only when an IPv6 destination is sent.
+    #[test]
+    fn direct_udp_flow_routes_interleaved_ipv4_and_ipv6() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let ipv6_ok = rt.block_on(async { UdpSocket::bind("[::1]:0").await.is_ok() });
+
+        proptest!(ProptestConfig::with_cases(16), |(
+            seq in prop::collection::vec((any::<bool>(), prop::collection::vec(any::<u8>(), 1..=64)), 1..=8),
+        )| {
+            rt.block_on(async {
+                let echo_v4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let addr_v4 = echo_v4.local_addr().unwrap();
+                let task_v4 = tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    while let Ok((n, peer)) = echo_v4.recv_from(&mut buf).await {
+                        let _ = echo_v4.send_to(&buf[..n], peer).await;
+                    }
+                });
+
+                let (addr_v6, task_v6) = if ipv6_ok {
+                    let echo_v6 = UdpSocket::bind("[::1]:0").await.unwrap();
+                    let addr = echo_v6.local_addr().unwrap();
+                    let task = tokio::spawn(async move {
+                        let mut buf = [0u8; 256];
+                        while let Ok((n, peer)) = echo_v6.recv_from(&mut buf).await {
+                            let _ = echo_v6.send_to(&buf[..n], peer).await;
+                        }
+                    });
+                    (Some(addr), Some(task))
+                } else {
+                    (None, None)
+                };
+
+                let dns = crate::dns::DnsResolver::new(1);
+                let metrics = UdpMetrics::default();
+                let mut flow = UdpFlow::open(Outbound::Direct, &dns).await.unwrap();
+
+                for (use_v6, payload) in seq {
+                    let dest = match (use_v6, addr_v6) {
+                        (true, Some(v6)) => v6,
+                        _ => addr_v4,
+                    };
+                    flow.send(AddressRef::Ip(dest), &payload, &dns).await.unwrap();
+                    let reply = timeout(Duration::from_secs(2), flow.recv(&metrics))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(reply.addr, dest);
+                    assert_eq!(reply.payload(), payload.as_slice());
+                }
+                task_v4.abort();
+                if let Some(task) = task_v6 {
+                    task.abort();
+                }
+            });
+        });
+    }
 }

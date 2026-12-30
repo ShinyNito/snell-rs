@@ -1,6 +1,9 @@
+use asyncband::semaphore::{OwnedSemaphorePermit, Semaphore};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use thread_local::ThreadLocal;
 
 use snell_protocol::{CLIENT_POOL_MAX_IDLE_SECS, CLIENT_POOL_MAX_SIZE};
 use tokio::net::TcpStream;
@@ -16,12 +19,19 @@ pub(crate) struct Connection {
 struct PooledEntry {
     conn: Connection,
     returned_at: Instant,
+    _slot: Option<OwnedSemaphorePermit>,
 }
 
-/// Client reuse pool: bounded VecDeque, short std Mutex, entries carry return time.
+enum Entries {
+    Shared(Mutex<VecDeque<PooledEntry>>),
+    Worker {
+        local: Box<ThreadLocal<RefCell<VecDeque<PooledEntry>>>>,
+        slots: Arc<Semaphore>,
+    },
+}
 #[derive(Clone)]
 pub struct ReusePool {
-    inner: Arc<Mutex<VecDeque<PooledEntry>>>,
+    inner: Arc<Entries>,
     max_size: usize,
     max_idle: Duration,
 }
@@ -52,54 +62,83 @@ impl ReusePool {
 
     pub(crate) fn with_limits(max_size: usize, max_idle: Duration) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(VecDeque::with_capacity(max_size))),
+            inner: Arc::new(Entries::Shared(Mutex::new(VecDeque::with_capacity(
+                max_size,
+            )))),
             max_size,
             max_idle,
         }
     }
 
+    pub(crate) fn for_workers(&self) -> Self {
+        Self {
+            inner: Arc::new(Entries::Worker {
+                local: Box::default(),
+                slots: Arc::new(Semaphore::new(self.max_size)),
+            }),
+            max_idle: self.max_idle,
+            max_size: self.max_size,
+        }
+    }
+
     pub(crate) fn take(&self) -> Option<Connection> {
-        let mut entries = self.lock();
-        std::iter::from_fn(|| entries.pop_front())
-            .find(|entry| {
-                entry.returned_at.elapsed() < self.max_idle && !socket_dead(&entry.conn.stream)
-            })
-            .map(|entry| entry.conn)
+        self.with_entries(|entries| {
+            std::iter::from_fn(|| entries.pop_front())
+                .find(|entry| {
+                    entry.returned_at.elapsed() < self.max_idle && !socket_dead(&entry.conn.stream)
+                })
+                .map(|entry| entry.conn)
+        })
     }
 
     pub(crate) fn put(&self, conn: Connection) -> bool {
         if self.max_size == 0 || socket_dead(&conn.stream) {
             return false;
         }
-        let mut entries = self.lock();
-        if entries.len() >= self.max_size {
-            return false;
-        }
-        entries.push_back(PooledEntry {
-            conn,
-            returned_at: Instant::now(),
-        });
-        true
+        let slot = match &*self.inner {
+            Entries::Worker { slots, .. } => {
+                let Some(permit) = Arc::clone(slots).try_acquire_owned(1) else {
+                    return false;
+                };
+                Some(permit)
+            }
+            Entries::Shared(_) => None,
+        };
+        self.with_entries(|entries| {
+            if entries.len() >= self.max_size {
+                return false;
+            }
+            entries.push_back(PooledEntry {
+                conn,
+                returned_at: Instant::now(),
+                _slot: slot,
+            });
+            true
+        })
     }
 
     /// Drive from the listener's maintenance tick, including when unused.
     pub fn expire(&self) {
-        self.lock()
-            .retain(|entry| entry.returned_at.elapsed() < self.max_idle);
+        self.with_entries(|entries| {
+            entries.retain(|entry| entry.returned_at.elapsed() < self.max_idle)
+        });
     }
 
     pub fn len(&self) -> usize {
-        self.lock().len()
+        self.with_entries(|entries| entries.len())
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<PooledEntry>> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn with_entries<T>(&self, f: impl FnOnce(&mut VecDeque<PooledEntry>) -> T) -> T {
+        match &*self.inner {
+            Entries::Shared(inner) => f(&mut inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)),
+            Entries::Worker { local, .. } => f(&mut local.get_or_default().borrow_mut()),
+        }
     }
 }
 
@@ -194,5 +233,41 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(pool.take().is_none());
         assert_eq!(pool.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn worker_reuse_is_local_but_capacity_is_shared() {
+        let pool = ReusePool::with_limits(1, Duration::from_secs(30)).for_workers();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let make = |stream| {
+            let psk = Psk::new(b"0123456789abcdef").unwrap();
+            Connection {
+                stream,
+                codec: Codec::V4 {
+                    encoder: V4Encoder::os(&psk).unwrap(),
+                    decoder: V4Decoder::new(psk),
+                },
+            }
+        };
+        let first = TcpStream::connect(address).await.unwrap();
+        let _peer = listener.accept().await.unwrap();
+        assert!(pool.put(make(first)));
+        let worker = pool.clone();
+        thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    assert!(worker.take().is_none());
+                    let second = TcpStream::connect(address).await.unwrap();
+                    assert!(!worker.put(make(second)));
+                });
+        })
+        .join()
+        .unwrap();
+        let conn = pool.take().unwrap();
+        assert!(pool.put(conn));
     }
 }

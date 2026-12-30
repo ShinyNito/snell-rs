@@ -1,22 +1,20 @@
-//! `IPPROTO_TCP` sockopts that neither rustix 0.38 nor socket2 0.6 expose:
-//! TCP Fast Open, and (on Linux) the tcp-brutal module's parameters. Option
-//! numbers come from `libc`; every write goes through [`set_tcp_opt`].
-
-#[cfg(test)]
-use std::mem::MaybeUninit;
+#![cfg(unix)]
 
 use libc::IPPROTO_TCP;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use libc::TCP_FASTOPEN;
+#[cfg(target_os = "linux")]
+pub use libc::TCP_FASTOPEN_CONNECT;
 use rustix::fd::{AsFd, AsRawFd};
 use rustix::io::Errno;
 
 /// Set `IPPROTO_TCP` option `optname` to a `c_int`.
-pub(super) fn set_tcp_int<Fd: AsFd>(fd: Fd, optname: i32, value: i32) -> Result<(), Errno> {
+pub fn set_tcp_int<Fd: AsFd>(fd: Fd, optname: i32, value: i32) -> Result<(), Errno> {
     set_tcp_opt(fd, optname, &value.to_ne_bytes())
 }
 
 /// Set `IPPROTO_TCP` option `optname` to the raw bytes of its value.
-#[allow(unsafe_code)]
-pub(super) fn set_tcp_opt<Fd: AsFd>(fd: Fd, optname: i32, value: &[u8]) -> Result<(), Errno> {
+pub fn set_tcp_opt<Fd: AsFd>(fd: Fd, optname: i32, value: &[u8]) -> Result<(), Errno> {
     let raw = fd.as_fd().as_raw_fd();
     // SAFETY: `raw` is a live TCP socket borrowed via `AsFd`, and the kernel
     // reads at most `value.len()` bytes from a pointer valid for that length.
@@ -35,28 +33,18 @@ pub(super) fn set_tcp_opt<Fd: AsFd>(fd: Fd, optname: i32, value: &[u8]) -> Resul
 }
 
 /// Read `IPPROTO_TCP` option `optname` as a `c_int`.
-#[cfg(test)]
-#[allow(unsafe_code)]
-pub(super) fn get_tcp_int<Fd: AsFd>(fd: Fd, optname: i32) -> Result<i32, Errno> {
+pub fn get_tcp_int<Fd: AsFd>(fd: Fd, optname: i32) -> Result<i32, Errno> {
     let raw = fd.as_fd().as_raw_fd();
-    let mut value = MaybeUninit::<i32>::zeroed();
+    let mut value = 0i32;
     let mut len = size_of::<i32>() as libc::socklen_t;
     // SAFETY: `raw` is a live TCP socket. `value` is zeroed; the kernel writes
     // an i32 (or a prefix) for these options.
-    let ret = unsafe {
-        libc::getsockopt(
-            raw,
-            IPPROTO_TCP,
-            optname,
-            value.as_mut_ptr().cast(),
-            &mut len,
-        )
-    };
+    let ret =
+        unsafe { libc::getsockopt(raw, IPPROTO_TCP, optname, (&raw mut value).cast(), &mut len) };
     if ret != 0 {
         return Err(last_errno());
     }
-    // SAFETY: `value` was zeroed and getsockopt wrote the option prefix.
-    Ok(unsafe { value.assume_init() })
+    Ok(value)
 }
 
 fn last_errno() -> Errno {

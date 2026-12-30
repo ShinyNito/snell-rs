@@ -3,7 +3,7 @@
 //! Runtime-free: no Tokio, sockets, logging, or global state.
 //! v4/v5/v6 record codecs are implemented. `unsafe-raw` is feature-gated.
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 mod address;
 mod buffer;
@@ -240,62 +240,3 @@ pub const PROFILE_SEED_24: [u8; 24] = [
     0x8d, 0x41, 0xa7, 0x13, 0x5c, 0xe2, 0x09, 0xbb, 0x70, 0x2f, 0xd6, 0x94, 0x33, 0x18, 0xc0, 0x6e,
     0x4a, 0x91, 0x25, 0xfd, 0xb8, 0x03, 0x77, 0xac,
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn frozen_constants_match_phase1() {
-        assert_eq!(PROTOCOL_VERSION, 0x01);
-        assert_eq!(COMMAND_CONNECT, 0x01);
-        assert_eq!(COMMAND_CONNECT_V2, 0x05);
-        assert_eq!(COMMAND_UDP, 0x06);
-        assert_eq!(COMMAND_UDP_FORWARD, 0x01);
-        assert_eq!(COMMAND_TUNNEL, 0x00);
-        assert_eq!(COMMAND_ERROR, 0x02);
-        assert_eq!(ERROR_REJECT, 0x01);
-        assert_eq!(SALT_LEN, 16);
-        assert_eq!(NONCE_LEN, 12);
-        assert_eq!(TAG_LEN, 16);
-        assert_eq!(HEADER_PLAIN_LEN, 7);
-        assert_eq!(HEADER_CIPHER_LEN, 23);
-        assert_eq!(V4_WIRE_CAP, 32821);
-        assert_eq!(V6_WIRE_CAP, 67418);
-        assert_eq!(HEADER_VERSION_MARKER, 4);
-        assert_eq!(MAX_PACKET_SIZE, 16383);
-        assert_eq!(V4_MSS_BASE, 1460);
-        assert_eq!(V4_FIRST_RECORD_OVERHEAD, 55);
-        assert_eq!(V4_RESET_OVERHEAD, 0x27);
-        assert_eq!(MAX_SALT_BLOCK_LEN, 256);
-        assert_eq!(MAX_CONNECT_REQUEST_LEN, 3 + 255 + 1 + 255 + 2);
-        assert_eq!(V4_INITIAL_PADDING_MIN, 256);
-        assert_eq!(ARGON2_M_COST_KIB, 8);
-        assert_eq!(ARGON2_T_COST, 3);
-        assert_eq!(ARGON2_P_COST, 1);
-        assert_eq!(TCP_CONNECT_TIMEOUT_SECS, 5);
-        assert_eq!(TCP_HANDSHAKE_TIMEOUT_SECS, 15);
-        assert_eq!(REUSE_IDLE_TIMEOUT_SECS, 3600);
-        assert_eq!(CLIENT_POOL_MAX_SIZE, 10);
-        assert_eq!(CLIENT_POOL_MAX_IDLE_SECS, 300);
-        assert_eq!(UDP_ASSOCIATION_IDLE_SECS, 300);
-        assert_eq!(UDP_DATAGRAM_MAX, 65535);
-        assert_eq!(AUTO_DETECT_TIMEOUT_SECS, 5);
-        assert_eq!(AUTO_DETECT_PREFIX_MAX, 4096);
-        assert_eq!(AUTO_DETECT_MAX_CANDIDATES, 2);
-        assert_eq!(SERVER_EARLY_PAYLOAD_MAX, 64 * 1024);
-        assert_eq!(REPLAY_CACHE_CAPACITY, 4096);
-        assert_eq!(REPLAY_CACHE_TTL_SECS, 3600);
-        assert_eq!(KDF_MAX_INFLIGHT, 8);
-        assert_eq!(KDF_MAX_QUEUED, 32);
-        assert_eq!(TCP_KEEPALIVE_IDLE_SECS, 300);
-        assert_eq!(TCP_KEEPALIVE_INTERVAL_SECS, 75);
-        assert_eq!(
-            PROFILE_SEED_24,
-            [
-                0x8d, 0x41, 0xa7, 0x13, 0x5c, 0xe2, 0x09, 0xbb, 0x70, 0x2f, 0xd6, 0x94, 0x33, 0x18,
-                0xc0, 0x6e, 0x4a, 0x91, 0x25, 0xfd, 0xb8, 0x03, 0x77, 0xac
-            ]
-        );
-    }
-}

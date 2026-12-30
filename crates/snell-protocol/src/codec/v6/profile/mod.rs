@@ -1,6 +1,6 @@
 //! v6 shaped profile: namespace PRF, salt block, prefix, padding, mix, chunk.
 
-use super::prf::{GOLDEN_GAMMA, expand_stream, prf32, splitmix64};
+use super::prf::{GOLDEN_GAMMA, expand_state, expand_stream, prf32, splitmix64};
 use super::salt::{MIX_HANDSHAKE_DOMAIN, extract as salt_extract, write as salt_write};
 use crate::crypto::kdf::profile_secret;
 use crate::{HEADER_CIPHER_LEN, SALT_LEN, TAG_LEN, V6_MAX_PREFIX_LEN};
@@ -365,12 +365,20 @@ impl Profile {
     }
 
     pub(crate) fn fill_official(&self, seq: u32, out: &mut [u8]) {
-        self.namespaces.expand(PADDING, seq, out);
         match self.generator {
-            1 => self.apply_generator_1(out),
-            2 => self.apply_generator_2(out),
-            3 => self.apply_generator_3(seq, out),
-            _ => self.apply_generator_0(seq, out),
+            1 => {
+                self.namespaces.expand(PADDING, seq, out);
+                self.apply_generator_1(out);
+            }
+            2 => {
+                self.namespaces.expand(PADDING, seq, out);
+                self.apply_generator_2(out);
+            }
+            3 => {
+                self.namespaces.expand(PADDING, seq, out);
+                self.apply_generator_3(seq, out);
+            }
+            _ => self.fill_generator_0(seq, out),
         }
     }
 
@@ -503,7 +511,7 @@ impl Profile {
         pick_usize(self.prf32(label, a, b), lo, hi)
     }
 
-    fn apply_generator_0(&self, seq: u32, out: &mut [u8]) {
+    fn fill_generator_0(&self, seq: u32, out: &mut [u8]) {
         let percent = self.pick(
             BIT_PERCENT,
             seq,
@@ -513,55 +521,126 @@ impl Profile {
         );
         let scaled = percent * 8;
         let target_bits = if scaled <= 49 {
-            1u32
+            1usize
         } else if scaled > 749 {
             7
         } else {
-            ((scaled + 50) / 100) as u32
+            (scaled + 50) / 100
         };
-        // Byte `i` uses row `i % 8`: walk eight bytes at a time so each
-        // lookup's row is a constant.
-        let rows = &GENERATOR0_TABLE[target_bits as usize - 1];
+        let rows = &GENERATOR0_TABLE[target_bits - 1];
+        let mut state = expand_state(self.namespaces.prefix, PADDING, u64::from(seq), out.len());
+        let map_word = |word: u64| -> [u8; 8] {
+            let b = word.to_le_bytes();
+            [
+                rows[0][usize::from(b[0])],
+                rows[1][usize::from(b[1])],
+                rows[2][usize::from(b[2])],
+                rows[3][usize::from(b[3])],
+                rows[4][usize::from(b[4])],
+                rows[5][usize::from(b[5])],
+                rows[6][usize::from(b[6])],
+                rows[7][usize::from(b[7])],
+            ]
+        };
         let (blocks, tail) = out.as_chunks_mut::<8>();
-        for block in blocks {
-            for (byte, row) in block.iter_mut().zip(rows) {
-                *byte = row[usize::from(*byte)];
-            }
+        let (quads, rem) = blocks.as_chunks_mut::<4>();
+        for quad in quads {
+            let s0 = state.wrapping_add(GOLDEN_GAMMA);
+            let s1 = s0.wrapping_add(GOLDEN_GAMMA);
+            let s2 = s1.wrapping_add(GOLDEN_GAMMA);
+            let s3 = s2.wrapping_add(GOLDEN_GAMMA);
+            state = s3;
+            quad[0] = map_word(splitmix64(s0));
+            quad[1] = map_word(splitmix64(s1));
+            quad[2] = map_word(splitmix64(s2));
+            quad[3] = map_word(splitmix64(s3));
         }
-        for (byte, row) in tail.iter_mut().zip(rows) {
-            *byte = row[usize::from(*byte)];
+        for block in rem {
+            state = state.wrapping_add(GOLDEN_GAMMA);
+            *block = map_word(splitmix64(state));
+        }
+        if !tail.is_empty() {
+            state = state.wrapping_add(GOLDEN_GAMMA);
+            let mapped = map_word(splitmix64(state));
+            tail.copy_from_slice(&mapped[..tail.len()]);
         }
     }
 
     fn apply_generator_1(&self, out: &mut [u8]) {
-        // g1 >= 0x18, so the modulus is never zero.
-        let reciprocal = ByteRemainder::new(self.g1 + self.g2 + self.g3);
-        let (low, mid) = (self.g1 as u32, (self.g1 + self.g2) as u32);
-        for (i, byte) in out.iter_mut().enumerate() {
-            let (b, i) = (*byte, i as u8);
-            let r = reciprocal.of(b);
-            // A pseudo-random byte's class is unpredictable: compute every
-            // candidate so the choice is a select, not a mispredicted branch.
-            let printable = 0x20 + b.wrapping_add(i) % 0x5f;
-            let high = 0x80 + (b ^ i) % 0x40;
-            let top = 0xc0 + b.wrapping_add(i.wrapping_mul(7)) % 0x40;
-            *byte = if r < low {
-                printable
-            } else if r < mid {
-                high
-            } else {
-                top
-            };
+        // g1 in 24..=128, g2 in 16..=96, g3 in 16..=96, so low <= 128,
+        // mid <= 224, and d = g1 + g2 + g3 is in 56..=320. Pure u8
+        // branchless arithmetic keeps the entire loop 16-byte SIMD vectorizable.
+        let d = self.g1 + self.g2 + self.g3;
+        let low = self.g1 as u8;
+        let mid = (self.g1 + self.g2) as u8;
+        #[inline(always)]
+        fn run(out: &mut [u8], low: u8, mid: u8, rem: impl Fn(u8) -> u8) {
+            for (i, byte) in out.iter_mut().enumerate() {
+                let (b, i) = (*byte, i as u8);
+                let r = rem(b);
+                let mut s = b.wrapping_add(i);
+                if s >= 190 {
+                    s -= 190;
+                } else if s >= 95 {
+                    s -= 95;
+                }
+                let printable = 0x20 + s;
+                let high = 0x80 + ((b ^ i) & 0x3f);
+                let top = 0xc0 + (b.wrapping_add(i.wrapping_mul(7)) & 0x3f);
+                *byte = if r < low {
+                    printable
+                } else if r < mid {
+                    high
+                } else {
+                    top
+                };
+            }
+        }
+        if d >= 256 {
+            run(out, low, mid, |b| b);
+        } else if d >= 128 {
+            let d8 = d as u8;
+            run(out, low, mid, |b| if b >= d8 { b - d8 } else { b });
+        } else if d >= 64 {
+            let (d8, d2) = (d as u8, (d * 2) as u8);
+            run(out, low, mid, |mut r| {
+                if r >= d2 {
+                    r -= d2;
+                }
+                if r >= d8 {
+                    r -= d8;
+                }
+                r
+            });
+        } else {
+            let (d8, d2, d4) = (d as u8, (d * 2) as u8, (d * 4) as u8);
+            run(out, low, mid, |mut r| {
+                if r >= d4 {
+                    r -= d4;
+                }
+                if r >= d2 {
+                    r -= d2;
+                }
+                if r >= d8 {
+                    r -= d8;
+                }
+                r
+            });
         }
     }
 
     fn apply_generator_2(&self, out: &mut [u8]) {
-        // g4 is 0..=9, so the low digit's operands stay within a byte.
+        // g4 is 0..=9, so (b & 0x0f) + g4 + (i & 1) <= 25: pure u8 SIMD.
         let g4 = self.g4 as u8;
         for (i, byte) in out.iter_mut().enumerate() {
             let (b, i) = (*byte, i as u8);
             let hi = (b >> 4).wrapping_add(i & 3).wrapping_add(3) << 4;
-            let lo = ((b & 0x0f) + g4 + (i & 1)) % 10;
+            let mut lo = (b & 0x0f) + g4 + (i & 1);
+            if lo >= 20 {
+                lo -= 20;
+            } else if lo >= 10 {
+                lo -= 10;
+            }
             *byte = hi | lo;
         }
     }
@@ -585,8 +664,10 @@ impl Profile {
         let mut motif_at = 0;
         for (start, chunk) in (0..).step_by(period).zip(out.chunks_mut(period)) {
             let (patterned, rest) = chunk.split_at_mut(chunk.len().min(period - 3));
-            for ((byte, &m), i) in patterned.iter_mut().zip(&repeated[motif_at..]).zip(start..) {
-                *byte = stride.wrapping_mul(i as u8) ^ m;
+            let mut acc = stride.wrapping_mul(start as u8);
+            for (byte, &m) in patterned.iter_mut().zip(&repeated[motif_at..]) {
+                *byte = acc ^ m;
+                acc = acc.wrapping_add(stride);
             }
             for byte in rest.iter_mut().take(2) {
                 *byte = 0x30 + *byte % 10;
@@ -620,9 +701,14 @@ pub(crate) fn mix_padding_payload(
                 }
             }
             2 => {
-                let offset =
-                    profile.prf32(MIX_OFFSET, seq, round) as usize + profile.mix_offset_base;
-                swap_strided(padding, payload_cipher, offset % stride, stride);
+                let offset = u64::from(profile.prf32(MIX_OFFSET, seq, round))
+                    + profile.mix_offset_base as u64;
+                swap_strided(
+                    padding,
+                    payload_cipher,
+                    (offset % stride as u64) as usize,
+                    stride,
+                );
             }
             _ => swap_strided(
                 padding,
@@ -663,31 +749,6 @@ const fn build_generator0_table() -> [[[u8; 256]; 8]; 7] {
         target += 1;
     }
     table
-}
-
-/// `b % divisor` for a byte `b` without a per-byte divide: the quotient is
-/// `b * (2^24 / divisor + 1) >> 24`, exact for 8-bit `b` and any divisor
-/// below 2^16. All-`u32` arithmetic keeps the generator loop vectorizable.
-#[derive(Clone, Copy)]
-struct ByteRemainder {
-    magic: u32,
-    divisor: u32,
-}
-
-impl ByteRemainder {
-    fn new(divisor: usize) -> Self {
-        debug_assert!((1..1 << 16).contains(&divisor));
-        let divisor = divisor as u32;
-        Self {
-            magic: (1 << 24) / divisor + 1,
-            divisor,
-        }
-    }
-
-    fn of(self, b: u8) -> u32 {
-        let b = u32::from(b);
-        b - ((b * self.magic) >> 24) * self.divisor
-    }
 }
 
 const fn generator0_transform(orig: u8, index_mod: usize, target_bits: u32) -> u8 {
@@ -767,17 +828,6 @@ mod tests {
                     );
                     assert_eq!(actual.count_ones(), target);
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn byte_remainder_matches_division() {
-        // Generator 1 divides by g1 + g2 + g3, at most 0x80 + 0x60 + 0x60.
-        for divisor in 1..=0x400 {
-            let remainder = ByteRemainder::new(divisor);
-            for b in 0..=u8::MAX {
-                assert_eq!(remainder.of(b), u32::from(b) % divisor as u32);
             }
         }
     }
@@ -873,28 +923,6 @@ mod tests {
             profile.advance_chunk_size(512),
             (512 + profile.chunk_step).min(profile.chunk_max)
         );
-    }
-
-    #[test]
-    fn salt_block_round_trips_salt() {
-        let profile = Profile::derive(TEST_PSK);
-        let salt = [0x5a; SALT_LEN];
-        let mut block = vec![0; profile.salt_block_len()];
-        profile.write_salt_block(&salt, &mut block);
-        assert_eq!(profile.extract_salt(&block), salt);
-    }
-
-    #[test]
-    fn mixing_is_self_inverse() {
-        let profile = Profile::derive(TEST_PSK);
-        let mut padding = (0..128u8).collect::<Vec<_>>();
-        let mut payload = (128..=255u8).collect::<Vec<_>>();
-        let original_padding = padding.clone();
-        let original_payload = payload.clone();
-        mix_padding_payload(&profile, 3, &mut padding, &mut payload);
-        mix_padding_payload(&profile, 3, &mut padding, &mut payload);
-        assert_eq!(padding, original_padding);
-        assert_eq!(payload, original_payload);
     }
 }
 

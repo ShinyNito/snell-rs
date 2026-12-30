@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
+use asyncband::semaphore::Semaphore;
 use snell_protocol::{Psk, aead_key};
-use tokio::sync::Semaphore;
 
 const PSK: &[u8] = b"0123456789abcdef";
 const ROUNDS: usize = 32;
@@ -152,7 +152,7 @@ async fn concurrent_spawn(
         let mut s = salt;
         s[0] = i as u8;
         joins.push(tokio::spawn(async move {
-            let permit = sem.acquire_owned().await.unwrap();
+            let permit = sem.acquire_owned(1).await;
             let out = tokio::task::spawn_blocking(move || aead_key(&psk_bytes, &s))
                 .await
                 .unwrap()

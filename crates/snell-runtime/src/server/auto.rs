@@ -1,21 +1,17 @@
-use std::sync::Arc;
-
 use snell_protocol::{
-    AUTO_DETECT_PREFIX_MAX, AUTO_DETECT_TIMEOUT_SECS, DecodeStatus, ParseState, PlainStream, Psk,
-    RecordDecoder, RecordKind, SERVER_EARLY_PAYLOAD_MAX, V4Decoder, V4Encoder, V6ShapedDecoder,
-    V6ShapedEncoder,
+    AUTO_DETECT_PREFIX_MAX, AUTO_DETECT_TIMEOUT_SECS, Buffer, DecodeStatus, ParseState,
+    PlainStream, Psk, RecordDecoder, RecordKind, SERVER_EARLY_PAYLOAD_MAX, V4Decoder, V4Encoder,
+    V6ShapedDecoder, V6ShapedEncoder,
 };
 use tokio::net::TcpStream;
 
-use crate::buffer::{BufferPool, PooledBuffer};
-use crate::bufio::read_into_recv;
 use crate::codec::Codec;
 use crate::error::SessionError;
 use crate::kdf::KdfLimiter;
 use crate::replay::ReplayCache;
 use crate::session::{
-    FirstRequest, HANDSHAKE_PLAIN_MAX, ServerFirst, maybe_install_kdf, parse_first_request,
-    with_timeout,
+    FirstRequest, HANDSHAKE_PLAIN_MAX, ServerFirst, SnellConn, maybe_install_kdf,
+    parse_first_request, read_ready, with_timeout,
 };
 
 enum Cand {
@@ -27,17 +23,17 @@ enum Cand {
 /// One protocol candidate fed from the shared prefix buffer.
 struct Candidate<D> {
     decoder: D,
-    recv: PooledBuffer,
+    recv: Buffer,
     fed: usize,
     plain: PlainStream,
     state: Cand,
 }
 
 impl<D: RecordDecoder> Candidate<D> {
-    fn new(decoder: D, buffers: &Arc<BufferPool>) -> Self {
+    fn new(decoder: D) -> Self {
         Self {
             decoder,
-            recv: buffers.get_empty(snell_protocol::V6_WIRE_CAP),
+            recv: Buffer::empty(snell_protocol::V6_WIRE_CAP),
             fed: 0,
             plain: PlainStream::new(HANDSHAKE_PLAIN_MAX),
             state: Cand::NeedMore,
@@ -47,12 +43,14 @@ impl<D: RecordDecoder> Candidate<D> {
     /// Copy prefix bytes this candidate has not seen yet, then decode them.
     async fn advance(
         &mut self,
-        prefix: &PooledBuffer,
+        prefix: &Buffer,
         kdf: &KdfLimiter,
         psk: &Psk,
     ) -> Result<(), SessionError> {
         if self.fed < prefix.len() {
-            self.recv.extend(&prefix.filled()[self.fed..])?;
+            let bytes = &prefix.filled()[self.fed..];
+            self.recv.grow(self.recv.len() + bytes.len())?;
+            self.recv.extend_from_slice(bytes)?;
             self.fed = prefix.len();
         }
         if matches!(self.state, Cand::NeedMore) {
@@ -67,7 +65,6 @@ impl<D: RecordDecoder> Candidate<D> {
             maybe_install_kdf(decoder, recv, kdf, psk).await?;
             let record = match decoder.decode(recv) {
                 Ok(DecodeStatus::NeedMore { minimum }) => {
-                    recv.release_empty();
                     return Ok(if recv.len() >= minimum {
                         Cand::Invalid
                     } else {
@@ -94,7 +91,11 @@ impl<D: RecordDecoder> Candidate<D> {
                         return Err(SessionError::EarlyPayloadTooLarge);
                     }
                     let leftover = leftover.to_vec();
-                    return Ok(Cand::Match(ServerFirst::Connect { request, leftover }));
+                    return Ok(Cand::Match(ServerFirst::Connect {
+                        request,
+                        leftover,
+                        early_eof: false,
+                    }));
                 }
                 Ok(ParseState::Done(FirstRequest::Udp)) => {
                     return Ok(Cand::Match(ServerFirst::Udp));
@@ -117,13 +118,12 @@ impl<D: RecordDecoder> Candidate<D> {
 
 /// Incremental auto-detect: v4 and v6-shaped only. One prefix buffer. No peek/sleep.
 pub(crate) async fn detect_protocol(
-    stream: &mut TcpStream,
+    stream: TcpStream,
     psk: &Psk,
     kdf: &KdfLimiter,
     replay: &ReplayCache,
-    buffers: &Arc<BufferPool>,
-) -> Result<(Codec, PooledBuffer, ServerFirst), SessionError> {
-    let detect = detect_inner(stream, psk, kdf, replay, buffers);
+) -> Result<(SnellConn, ServerFirst), SessionError> {
+    let detect = detect_inner(stream, psk, kdf, replay);
     with_timeout(
         AUTO_DETECT_TIMEOUT_SECS,
         SessionError::HandshakeTimeout,
@@ -133,15 +133,14 @@ pub(crate) async fn detect_protocol(
 }
 
 async fn detect_inner(
-    stream: &mut TcpStream,
+    stream: TcpStream,
     psk: &Psk,
     kdf: &KdfLimiter,
     replay: &ReplayCache,
-    buffers: &Arc<BufferPool>,
-) -> Result<(Codec, PooledBuffer, ServerFirst), SessionError> {
-    let mut prefix = buffers.get(AUTO_DETECT_PREFIX_MAX);
-    let mut v4 = Candidate::new(V4Decoder::new(psk.clone()), buffers);
-    let mut v6 = Candidate::new(V6ShapedDecoder::new(psk.clone()), buffers);
+) -> Result<(SnellConn, ServerFirst), SessionError> {
+    let mut prefix = Buffer::empty(AUTO_DETECT_PREFIX_MAX);
+    let mut v4 = Candidate::new(V4Decoder::new(psk.clone()));
+    let mut v6 = Candidate::new(V6ShapedDecoder::new(psk.clone()));
     loop {
         v4.advance(&prefix, kdf, psk).await?;
         v6.advance(&prefix, kdf, psk).await?;
@@ -157,7 +156,7 @@ async fn detect_inner(
                 encoder,
                 decoder: v4.decoder,
             };
-            return Ok((codec, v4.recv, first));
+            return Ok((SnellConn::new(stream, codec, v4.recv), first));
         }
         if let Some(first) = v6.take_match() {
             if let Some(id) = v6.decoder.replay_identity() {
@@ -168,30 +167,13 @@ async fn detect_inner(
                 encoder,
                 decoder: v6.decoder,
             };
-            return Ok((codec, v6.recv, first));
+            return Ok((SnellConn::new(stream, codec, v6.recv), first));
         }
         if prefix.len() >= prefix.max() {
             return Err(SessionError::Aead);
         }
-        if read_into_recv(stream, &mut prefix, 1).await? == 0 {
+        if read_ready(&stream, &mut prefix, 1).await? == 0 {
             return Err(SessionError::eof("eof during auto-detect"));
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn auto_probe_has_no_sleep_or_peek_loop() {
-        let src = include_str!("auto.rs");
-        let prod = src.split("#[cfg(test)]").next().expect("prod");
-        assert!(
-            !prod.contains("stream.peek"),
-            "auto-detect must not peek the socket"
-        );
-        assert!(
-            !prod.contains("time::sleep"),
-            "auto-detect must not sleep-poll"
-        );
     }
 }

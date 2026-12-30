@@ -1,10 +1,10 @@
-use libc::{TCP_FASTOPEN, TCP_FASTOPEN_CONNECT};
 use rustix::io::Errno;
 use rustix::net::sockopt;
+use snell_sockopt::{TCP_FASTOPEN, TCP_FASTOPEN_CONNECT};
 use tokio::net::{TcpSocket, TcpStream};
 
-use super::sockopt::{set_tcp_int, set_tcp_opt};
 use super::{PlatformError, TcpBrutal};
+use snell_sockopt::{set_tcp_int, set_tcp_opt};
 
 const TCP_FASTOPEN_QUEUE: i32 = 256;
 /// Private sockopt of the out-of-tree tcp-brutal module; not in `libc`.
@@ -21,12 +21,12 @@ pub(crate) fn set_tcp_fastopen_connect(socket: &TcpSocket) -> Result<(), Platfor
 
 #[cfg(test)]
 pub(crate) fn read_tcp_fastopen_listener(socket: &TcpSocket) -> Result<i32, PlatformError> {
-    super::sockopt::get_tcp_int(socket, TCP_FASTOPEN).map_err(tfo_error)
+    snell_sockopt::get_tcp_int(socket, TCP_FASTOPEN).map_err(tfo_error)
 }
 
 #[cfg(test)]
 pub(crate) fn read_tcp_fastopen_connect(socket: &TcpSocket) -> Result<i32, PlatformError> {
-    super::sockopt::get_tcp_int(socket, TCP_FASTOPEN_CONNECT).map_err(tfo_error)
+    snell_sockopt::get_tcp_int(socket, TCP_FASTOPEN_CONNECT).map_err(tfo_error)
 }
 
 fn tfo_error(error: Errno) -> PlatformError {

@@ -3,40 +3,38 @@
 
 use std::sync::atomic::Ordering;
 
-use snell_protocol::{Error, RecordDecoder, RecordEncoder, decode_udp_request};
-use tokio::net::TcpStream;
+use snell_protocol::{Error, decode_udp_request};
 use tokio::time::Instant;
 
 use super::outbound::UdpFlow;
 use crate::ServerConfig;
-use crate::buffer::PooledBuffer;
 use crate::error::SessionError;
-use crate::kdf::KdfLimiter;
-use crate::session::{RecordEvent, decode_once, write_reject, write_tunnel, write_udp_response};
+use crate::session::{RecordEvent, SnellConn, with_handshake_timeout};
 
 /// Relay one Snell UDP association through the server's outbound.
-pub(crate) async fn run_server_udp<E: RecordEncoder, D: RecordDecoder>(
-    snell: &mut TcpStream,
-    encoder: &mut E,
-    decoder: &mut D,
+pub(crate) async fn run_server_udp(
+    snell: &mut SnellConn,
     config: &ServerConfig,
-    kdf: &KdfLimiter,
-    recv: &mut PooledBuffer,
 ) -> Result<(), SessionError> {
-    let (buffers, udp) = (&config.buffers, &config.udp);
+    let udp = &config.udp;
     let Some(_slot) = udp.metrics.admit(udp.limits.max_associations) else {
-        let _ = write_reject(encoder, buffers, snell, "udp association limit").await;
+        let _ = snell.write_reject("udp association limit").await;
         return Err(SessionError::UdpLimit);
     };
 
-    let mut flow = match UdpFlow::open(config.outbound, &udp.dns).await {
+    let mut flow = match with_handshake_timeout(async {
+        let flow = UdpFlow::open(config.outbound, &udp.dns).await?;
+        snell.write_tunnel_reply().await?;
+        Ok(flow)
+    })
+    .await
+    {
         Ok(flow) => flow,
         Err(error) => {
-            let _ = write_reject(encoder, buffers, snell, &error.to_string()).await;
+            let _ = snell.write_reject(&error.to_string()).await;
             return Err(error);
         }
     };
-    write_tunnel(encoder, buffers, snell).await?;
     // `peer` comes from the enclosing `session` span.
     tracing::info!(outbound = ?config.outbound, "udp association established");
 
@@ -50,12 +48,12 @@ pub(crate) async fn run_server_udp<E: RecordEncoder, D: RecordDecoder>(
                 tracing::debug!("udp association expired after idle timeout");
                 return Ok(());
             }
-            record = decode_once(decoder, recv, &mut snell_r, kdf, &config.psk) => {
+            record = snell_r.decode_once() => {
                 sleep.as_mut().reset(Instant::now() + udp.limits.idle);
                 let RecordEvent::Data(record) = record? else {
                     return Ok(());
                 };
-                let sent = match decode_udp_request(record.plaintext(recv.filled())) {
+                let sent = match decode_udp_request(snell_r.plaintext(&record)) {
                     Ok(packet) => {
                         let dest = packet.address;
                         tracing::trace!(%dest, len = packet.payload.len(), "udp send");
@@ -71,12 +69,12 @@ pub(crate) async fn run_server_udp<E: RecordEncoder, D: RecordDecoder>(
                 if sent.is_err() {
                     udp.metrics.invalid.fetch_add(1, Ordering::Relaxed);
                 }
-                decoder.consume(recv, &record)?;
+                snell_r.consume(&record)?;
             }
-            reply = flow.recv(buffers, &udp.metrics) => {
+            reply = flow.recv(&udp.metrics) => {
                 sleep.as_mut().reset(Instant::now() + udp.limits.idle);
                 let reply = reply?;
-                match write_udp_response(encoder, buffers, &mut snell_w, reply.addr, reply.payload())
+                match snell_w.write_udp_response(reply.addr, reply.payload())
                     .await
                 {
                     Err(SessionError::Protocol(Error::PayloadTooLarge)) => {

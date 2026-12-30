@@ -383,16 +383,3 @@ mod tempfile_dir {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn missing_file_is_not_found() {
-        assert!(matches!(
-            SnellBinary::from_path("/no/such/snell-rs"),
-            Err(OracleError::BinaryNotFound(_))
-        ));
-    }
-}

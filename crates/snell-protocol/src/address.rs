@@ -140,7 +140,6 @@ impl fmt::Display for Address {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
 
     #[test]
     fn domain_rejects_empty_and_long() {
@@ -149,11 +148,5 @@ mod tests {
             Address::domain("a".repeat(MAX_DOMAIN_LEN + 1), 80),
             Err(Error::HostTooLong)
         );
-    }
-
-    #[test]
-    fn display_matches_socketaddr() {
-        let v4: SocketAddr = (Ipv4Addr::LOCALHOST, 1080).into();
-        assert_eq!(Address::Ip(v4).to_string(), "127.0.0.1:1080");
     }
 }

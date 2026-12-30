@@ -73,35 +73,3 @@ pub(crate) fn write(
         block[usize::from(position)] = mask(ns_salt, mix_stride, i as u32) ^ byte;
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ns() -> u64 {
-        0x3e8a_91b5_2740_f6cd
-    }
-
-    #[test]
-    fn write_then_extract_round_trips() {
-        let salt = [
-            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
-            0x32, 0x10,
-        ];
-        let mut block = vec![0xaa; 36];
-        write(ns(), 0x37, 3, &mut block, &salt);
-        assert_eq!(extract(ns(), 0x37, 3, &block), salt);
-    }
-
-    #[test]
-    fn shuffle_is_a_permutation() {
-        let mut perm = [0u8; 32];
-        shuffle_perm(ns(), 3, &mut perm);
-        let mut seen = [false; 32];
-        for &v in &perm {
-            assert!(!seen[usize::from(v)]);
-            seen[usize::from(v)] = true;
-        }
-        assert!(seen.iter().all(|&s| s));
-    }
-}

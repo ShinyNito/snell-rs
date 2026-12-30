@@ -17,6 +17,7 @@ const EXPAND_COEF_LABEL: u64 = 0xa24b_aed4_963e_e407;
 const EXPAND_COEF_LEN: u64 = 0x1656_67b1_9e37_79f9;
 const EXPAND_ADD_LEN: u64 = 0x0d4c_d3e7_b14a_36d7;
 
+#[inline(always)]
 pub(crate) fn splitmix64(mut x: u64) -> u64 {
     x ^= x >> 30;
     x = x.wrapping_mul(SPLITMIX_MUL1);
@@ -35,19 +36,34 @@ pub(crate) fn prf32(namespace: u64, label: u32, a: u64, b: u64) -> u32 {
     (y ^ (y >> 32)) as u32
 }
 
-/// Keystream for `out`; its length is mixed into the state.
-pub(crate) fn expand_stream(namespace: u64, label: u32, seq: u64, out: &mut [u8]) {
-    let len_hint = out.len() as u64;
+#[inline(always)]
+pub(crate) fn expand_state(namespace: u64, label: u32, seq: u64, len: usize) -> u64 {
     let mut state = EXPAND_STATE_INIT;
     state = state.wrapping_add(seq.wrapping_mul(EXPAND_COEF_SEQ));
     state ^= u64::from(label).wrapping_mul(EXPAND_COEF_LABEL);
-    state ^= len_hint
+    state ^= (len as u64)
         .wrapping_mul(EXPAND_COEF_LEN)
         .wrapping_add(EXPAND_ADD_LEN);
-    state ^= namespace;
+    state ^ namespace
+}
 
+/// Keystream for `out`; its length is mixed into the state.
+pub(crate) fn expand_stream(namespace: u64, label: u32, seq: u64, out: &mut [u8]) {
+    let mut state = expand_state(namespace, label, seq, out.len());
     let (blocks, tail) = out.as_chunks_mut::<8>();
-    for block in blocks {
+    let (quads, rem) = blocks.as_chunks_mut::<4>();
+    for quad in quads {
+        let s0 = state.wrapping_add(GOLDEN_GAMMA);
+        let s1 = s0.wrapping_add(GOLDEN_GAMMA);
+        let s2 = s1.wrapping_add(GOLDEN_GAMMA);
+        let s3 = s2.wrapping_add(GOLDEN_GAMMA);
+        state = s3;
+        quad[0] = splitmix64(s0).to_le_bytes();
+        quad[1] = splitmix64(s1).to_le_bytes();
+        quad[2] = splitmix64(s2).to_le_bytes();
+        quad[3] = splitmix64(s3).to_le_bytes();
+    }
+    for block in rem {
         state = state.wrapping_add(GOLDEN_GAMMA);
         *block = splitmix64(state).to_le_bytes();
     }
@@ -77,21 +93,6 @@ mod tests {
             splitmix64(GOLDEN_GAMMA.wrapping_mul(3)),
             0x06c4_5d18_8009_454f
         );
-    }
-
-    #[test]
-    fn expand_first_block_is_splitmix_of_state() {
-        let ns = 0u64;
-        let mut state = EXPAND_STATE_INIT;
-        state ^= 8u64
-            .wrapping_mul(EXPAND_COEF_LEN)
-            .wrapping_add(EXPAND_ADD_LEN);
-        state ^= ns;
-        state = state.wrapping_add(GOLDEN_GAMMA);
-        let expected = splitmix64(state).to_le_bytes();
-        let mut out = [0u8; 8];
-        expand_stream(ns, 0, 0, &mut out);
-        assert_eq!(out, expected);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Platform socket options and accept-error backoff.
 //!
 //! Keepalive uses socket2. TCP Fast Open and the tcp-brutal parameters go
-//! through [`sockopt`], the only kernel FFI. Each OS module exports the same
+//! through `snell-sockopt`, the only kernel FFI. Each OS module exports the same
 //! functions, re-exported here; other platforms report them unsupported.
 
 mod accept;
@@ -9,8 +9,6 @@ mod accept;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(unix)]
-mod sockopt;
 mod udp;
 #[cfg(all(test, windows))]
 mod windows;

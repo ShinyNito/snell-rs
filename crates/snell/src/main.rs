@@ -1,10 +1,13 @@
+use std::io::IsTerminal;
 use std::net::SocketAddr;
+use std::num::NonZeroU8;
 use std::path::PathBuf;
 
+use clap::builder::TypedValueParser;
 use clap::{ArgGroup, Args, Parser, Subcommand};
 use snell_config::{ClientConfig as FileClientConfig, ServerConfig as FileServerConfig};
 use snell_runtime::{
-    ClientConfig, Outbound, ReusePool, ServerConfig, UdpOptions, run_client, run_server,
+    ClientConfig, Endpoint, Outbound, ReusePool, ServerConfig, UdpOptions, run_workers,
 };
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -22,6 +25,14 @@ struct Cli {
     /// Log filter (`info`, `debug`, `snell_runtime=debug`). `RUST_LOG` wins if set.
     #[arg(long = "log-level", global = true, value_name = "FILTER")]
     log_level: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        default_value = "1",
+        value_parser = clap::value_parser!(u8).range(..=64).try_map(NonZeroU8::try_from),
+        help = "Run 1–64 single-threaded network workers"
+    )]
+    workers: NonZeroU8,
     #[command(subcommand)]
     command: Command,
 }
@@ -77,22 +88,18 @@ struct ServerArgs {
     socks5_outbound: Option<SocketAddr>,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    match cli.command {
+    let endpoint = match cli.command {
         Command::Version => {
             println!("snell-rs {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
         }
-        Command::Client(args) => {
-            init_logging(cli.log_level.as_deref());
-            run_client(client_config(args)?).await?;
-        }
-        Command::Server(args) => {
-            init_logging(cli.log_level.as_deref());
-            run_server(server_config(args)?).await?;
-        }
-    }
+        Command::Client(args) => Endpoint::Client(client_config(args)?),
+        Command::Server(args) => Endpoint::Server(server_config(args)?),
+    };
+    init_logging(cli.log_level.as_deref());
+    run_workers(endpoint, cli.workers)?;
     Ok(())
 }
 
@@ -104,6 +111,7 @@ fn init_logging(log_level: Option<&str>) {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
+                .with_ansi(std::io::stderr().is_terminal())
                 .with_timer(tracing_subscriber::fmt::time::UtcTime::rfc_3339())
                 .with_target(false)
                 .compact(),
@@ -128,8 +136,7 @@ fn client_config(args: ClientArgs) -> anyhow::Result<ClientConfig> {
         psk: file.psk,
         version: file.version,
         pool: file.reuse.then(ReusePool::new),
-        buffers: Default::default(),
-        udp: UdpOptions::new()?,
+        udp: UdpOptions::default(),
     })
 }
 
@@ -154,8 +161,7 @@ fn server_config(args: ServerArgs) -> anyhow::Result<ServerConfig> {
         psk: file.psk,
         selection: file.selection,
         outbound: file.outbound,
-        buffers: Default::default(),
-        udp: UdpOptions::new()?,
+        udp: UdpOptions::default(),
         tcp_brutal: file.tcp_brutal,
     })
 }

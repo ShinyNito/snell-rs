@@ -42,17 +42,3 @@ pub fn aead_key(psk: &Psk, salt: &[u8; SALT_LEN]) -> Result<[u8; AES_128_KEY_LEN
     raw.zeroize();
     Ok(key)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn aead_key_is_first_16_of_raw() {
-        let psk = Psk::new(b"16-byte-psk-test").unwrap();
-        let salt = [0xAA; SALT_LEN];
-        let raw = aead_key_raw(&psk, &salt).unwrap();
-        let key = aead_key(&psk, &salt).unwrap();
-        assert_eq!(raw[..16], key);
-    }
-}

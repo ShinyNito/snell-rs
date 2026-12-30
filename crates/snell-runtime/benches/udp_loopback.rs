@@ -2,8 +2,7 @@
 //!
 //! Handshake/KDF is warmed up and excluded from the timed window.
 //! Workloads are ping-pong datagrams and windowed bursts on the same
-//! association; the burst window keeps several datagrams queued so the
-//! association's encode/flush batching is exercised.
+//! association.
 //!
 //! Run: `cargo bench -p snell-runtime --bench udp_loopback`
 
@@ -107,8 +106,7 @@ async fn start_pair(flavor: ProtocolFlavor) -> Pair {
         psk: psk.clone(),
         selection: ProtocolSelection::Exact(flavor),
         outbound: Outbound::Direct,
-        buffers: Default::default(),
-        udp: UdpOptions::new().unwrap(),
+        udp: UdpOptions::default(),
         tcp_brutal: None,
     };
     tokio::spawn(async move {
@@ -123,8 +121,7 @@ async fn start_pair(flavor: ProtocolFlavor) -> Pair {
         psk,
         version: flavor,
         pool: None,
-        buffers: Default::default(),
-        udp: UdpOptions::new().unwrap(),
+        udp: UdpOptions::default(),
     };
     tokio::spawn(async move {
         let _ = serve_client(client_listener, client_cfg, async {

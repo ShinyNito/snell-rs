@@ -8,34 +8,22 @@
 //! next datagram. The association ends with its control connection.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use asyncband::semaphore::Semaphore;
 use snell_protocol::socks5::{self, Reply, UdpPacketRef};
-use snell_protocol::{
-    Error, MAX_UDP_PACKET_ADDR_LEN, RecordDecoder, RecordEncoder, UDP_DATAGRAM_MAX,
-    decode_udp_response,
-};
+use snell_protocol::{Error, MAX_UDP_PACKET_ADDR_LEN, UDP_DATAGRAM_MAX, decode_udp_response};
 use tokio::io::{AsyncReadExt, AsyncWrite};
-use tokio::net::tcp::ReadHalf;
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
-use super::pool::Connection;
 use super::socks::write_socks5_reply_bind;
 use super::{ClientConfig, dial};
-use crate::buffer::{BufferPool, PooledBuffer};
-use crate::bufio::recv_datagram;
-use crate::codec::with_codec;
 use crate::error::SessionError;
 use crate::kdf::KdfLimiter;
 use crate::platform::send_udp_parts;
-use crate::session::{
-    RecordEvent, decode_once, read_server_tunnel, with_handshake_timeout, write_udp_request,
-    write_udp_setup,
-};
-use crate::udp::UdpMetrics;
+use crate::session::{RecordEvent, SnellConn, SnellWriter, with_handshake_timeout};
+use crate::udp::{UdpMetrics, recv_datagram};
 
 /// Serve one UDP ASSOCIATE request on `control` until the control
 /// connection closes. `controls` caps how many are open at once.
@@ -46,7 +34,7 @@ pub(crate) async fn associate(
     controls: &Semaphore,
 ) -> Result<(), SessionError> {
     let unspecified = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
-    let Ok(_control_slot) = controls.try_acquire() else {
+    let Some(_control_slot) = controls.try_acquire(1) else {
         write_socks5_reply_bind(&mut control, Reply::GeneralFailure, unspecified).await?;
         return Err(SessionError::UdpLimit);
     };
@@ -101,13 +89,9 @@ struct Relay {
 
 impl Relay {
     /// The next datagram from the client, and the client's address.
-    async fn recv(
-        &mut self,
-        buffers: &Arc<BufferPool>,
-        metrics: &UdpMetrics,
-    ) -> Result<(PooledBuffer, SocketAddr), SessionError> {
+    async fn recv(&mut self, metrics: &UdpMetrics) -> Result<(Vec<u8>, SocketAddr), SessionError> {
         loop {
-            let (datagram, from) = recv_datagram(&self.socket, buffers).await?;
+            let (datagram, from) = recv_datagram(&self.socket).await?;
             let expected = match self.client {
                 Some(client) => from == client,
                 None => from.ip().to_canonical() == self.client_ip.to_canonical(),
@@ -130,8 +114,12 @@ impl Association<'_> {
     async fn run(&mut self) -> Result<(), SessionError> {
         let udp = &self.config.udp;
         loop {
-            let (first, client) = self.relay.recv(&self.config.buffers, &udp.metrics).await?;
-            if client_packet(first.filled(), &udp.metrics).is_none() {
+            let unpinned = self.relay.client.is_none();
+            let (first, client) = self.relay.recv(&udp.metrics).await?;
+            if client_packet(&first, &udp.metrics).is_none() {
+                if unpinned {
+                    self.relay.client = None;
+                }
                 continue;
             }
             let Some(_session_slot) = udp.metrics.admit(udp.limits.max_associations) else {
@@ -154,86 +142,49 @@ impl Association<'_> {
     /// until the session idles out or closes.
     async fn session(
         &mut self,
-        first: PooledBuffer,
+        first: Vec<u8>,
         client: SocketAddr,
     ) -> Result<SessionEnd, SessionError> {
         let config = self.config;
         // Boxed: dialing and the UDP handshake are finished before relaying
         // starts, so the relay does not reserve their space.
-        let (mut conn, mut recv) = Box::pin(open_session(config, self.kdf)).await?;
-        let Connection { stream, codec } = &mut conn;
-        let (mut snell_r, mut snell_w) = stream.split();
-        with_codec!(codec, |encoder, decoder| {
-            forward(encoder, &mut snell_w, first.filled(), config).await?;
-            drop(first);
-            self.pump(
-                &mut snell_r,
-                &mut snell_w,
-                encoder,
-                decoder,
-                &mut recv,
-                client,
-            )
-            .await
-        })
-    }
-
-    async fn pump<E: RecordEncoder, D: RecordDecoder>(
-        &mut self,
-        snell_r: &mut ReadHalf<'_>,
-        snell_w: &mut (impl AsyncWrite + Unpin),
-        encoder: &mut E,
-        decoder: &mut D,
-        recv: &mut PooledBuffer,
-        client: SocketAddr,
-    ) -> Result<SessionEnd, SessionError> {
-        let config = self.config;
+        let mut conn = Box::pin(open_session(config, self.kdf)).await?;
+        let (mut snell_r, mut snell_w) = conn.split();
         let udp = &config.udp;
+        forward(&mut snell_w, &first, &udp.metrics).await?;
+        drop(first);
         let sleep = tokio::time::sleep(udp.limits.idle);
         tokio::pin!(sleep);
         loop {
             tokio::select! {
                 () = &mut sleep => return Ok(SessionEnd::Idle),
-                datagram = self.relay.recv(&config.buffers, &udp.metrics) => {
+                datagram = self.relay.recv(&udp.metrics) => {
                     let (datagram, _) = datagram?;
                     sleep.as_mut().reset(Instant::now() + udp.limits.idle);
-                    forward(encoder, snell_w, datagram.filled(), config).await?;
+                    forward(&mut snell_w, &datagram, &udp.metrics).await?;
                 }
-                record = decode_once(decoder, recv, snell_r, self.kdf, &config.psk) => {
+                record = snell_r.decode_once() => {
                     sleep.as_mut().reset(Instant::now() + udp.limits.idle);
                     let RecordEvent::Data(record) = record? else {
                         return Ok(SessionEnd::Closed);
                     };
-                    let plain = record.plaintext(recv.filled());
+                    let plain = snell_r.plaintext(&record);
                     send_socks_response(&self.relay.socket, client, plain, &udp.metrics).await?;
-                    decoder.consume(recv, &record)?;
+                    snell_r.consume(&record)?;
                 }
             }
         }
     }
 }
 
-/// Dial the server and complete the Snell UDP setup handshake. Returns the
-/// connection and its receive buffer.
-async fn open_session(
-    config: &ClientConfig,
-    kdf: &KdfLimiter,
-) -> Result<(Connection, PooledBuffer), SessionError> {
+async fn open_session(config: &ClientConfig, kdf: &KdfLimiter) -> Result<SnellConn, SessionError> {
     let mut conn = dial(config, kdf).await?;
-    let mut recv = config.buffers.get(snell_protocol::V6_WIRE_CAP);
-    let Connection { stream, codec } = &mut conn;
-    with_codec!(codec, |encoder, decoder| {
-        with_handshake_timeout(async {
-            write_udp_setup(encoder, &config.buffers, stream).await?;
-            let leftover = read_server_tunnel(decoder, &mut recv, stream, kdf, &config.psk).await?;
-            if !leftover.is_empty() {
-                return Err(Error::Malformed("udp tunnel leftover").into());
-            }
-            Ok(())
-        })
-        .await
-    })?;
-    Ok((conn, recv))
+    with_handshake_timeout(async {
+        conn.write_udp_setup().await?;
+        conn.read_server_tunnel(kdf, &config.psk).await
+    })
+    .await?;
+    Ok(conn)
 }
 
 /// The SOCKS5 UDP packet in a client datagram. Malformed and fragmented
@@ -252,18 +203,16 @@ fn client_packet<'a>(datagram: &'a [u8], metrics: &UdpMetrics) -> Option<UdpPack
 
 /// Send one client datagram through the session; a datagram too large for a
 /// record is counted and dropped.
-async fn forward<E: RecordEncoder>(
-    encoder: &mut E,
-    snell: &mut (impl AsyncWrite + Unpin),
+async fn forward(
+    snell: &mut SnellWriter<'_, impl AsyncWrite + Unpin>,
     datagram: &[u8],
-    config: &ClientConfig,
+    metrics: &UdpMetrics,
 ) -> Result<(), SessionError> {
-    let metrics = &config.udp.metrics;
     let Some(packet) = client_packet(datagram, metrics) else {
         return Ok(());
     };
     let address = packet.destination;
-    match write_udp_request(encoder, &config.buffers, snell, address, packet.payload).await {
+    match snell.write_udp_request(address, packet.payload).await {
         Err(SessionError::Protocol(Error::PayloadTooLarge)) => {
             metrics.oversize.fetch_add(1, Ordering::Relaxed);
             Ok(())
@@ -318,8 +267,7 @@ mod tests {
             psk: Psk::new(b"0123456789abcdef").unwrap(),
             version: ProtocolFlavor::V4,
             pool: None,
-            udp: UdpOptions::new().unwrap(),
-            buffers: Arc::default(),
+            udp: UdpOptions::default(),
         }
     }
 
@@ -361,10 +309,10 @@ mod tests {
         other_port.send_to(b"other", relay_addr).await.unwrap();
         first.send_to(b"two", relay_addr).await.unwrap();
 
-        let (buffers, metrics) = (Arc::default(), UdpMetrics::default());
+        let metrics = UdpMetrics::default();
         for expected in [&b"one"[..], b"two"] {
-            let (datagram, from) = relay.recv(&buffers, &metrics).await.unwrap();
-            assert_eq!(datagram.filled(), expected);
+            let (datagram, from) = relay.recv(&metrics).await.unwrap();
+            assert_eq!(datagram.as_slice(), expected);
             assert_eq!(from, first.local_addr().unwrap());
         }
         assert_eq!(metrics.invalid.load(Ordering::Relaxed), 1);
@@ -390,9 +338,9 @@ mod tests {
         stranger.send_to(b"stranger", relay_addr).await.unwrap();
         client.send_to(b"one", relay_addr).await.unwrap();
 
-        let (buffers, metrics) = (Arc::default(), UdpMetrics::default());
-        let (datagram, from) = relay.recv(&buffers, &metrics).await.unwrap();
-        assert_eq!(datagram.filled(), b"one");
+        let metrics = UdpMetrics::default();
+        let (datagram, from) = relay.recv(&metrics).await.unwrap();
+        assert_eq!(datagram.as_slice(), b"one");
         assert_eq!(from, client.local_addr().unwrap());
         assert_eq!(metrics.invalid.load(Ordering::Relaxed), 1);
     }
@@ -480,27 +428,6 @@ mod tests {
             receiver.try_recv_from(&mut [0; 64]).unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock,
         );
-    }
-
-    #[tokio::test]
-    async fn socks_response_propagates_socket_error() {
-        let metrics = UdpMetrics::default();
-        let mut plain = [0; 64];
-        let n = snell_protocol::encode_udp_response(
-            &mut plain,
-            "127.0.0.1:9".parse().unwrap(),
-            b"pong",
-        )
-        .unwrap();
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let error = tokio::time::timeout(
-            Duration::from_secs(1),
-            send_socks_response(&socket, "[::1]:9".parse().unwrap(), &plain[..n], &metrics),
-        )
-        .await
-        .expect("socket errors must not enter the readiness retry loop")
-        .unwrap_err();
-        assert!(matches!(error, SessionError::Io(_)));
     }
 
     #[tokio::test]

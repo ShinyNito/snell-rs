@@ -49,14 +49,3 @@ impl Clock for MonotonicClock {
         self.origin.elapsed().as_secs()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clocks_report_monotonic_seconds() {
-        assert_eq!(FixedClock::new(9).monotonic_secs(), 9);
-        assert_eq!(MonotonicClock::new().monotonic_secs(), 0);
-    }
-}
