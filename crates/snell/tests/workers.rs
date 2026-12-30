@@ -27,7 +27,13 @@ async fn start(workers: Option<&str>, args: &[&str]) -> (Child, SocketAddr, Join
     let address = loop {
         let line = lines.next_line().await.unwrap().expect("startup log");
         if let Some(i) = line.find("127.0.0.1:") {
-            let expected = format!("workers={}", workers.unwrap_or("1"));
+            let expected = match workers {
+                Some(count) => format!("workers={count}"),
+                None => {
+                    let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+                    format!("workers={}", available.min(64))
+                }
+            };
             assert!(
                 line.split_whitespace().any(|field| field == expected),
                 "{line}"
@@ -51,10 +57,26 @@ async fn start(workers: Option<&str>, args: &[&str]) -> (Child, SocketAddr, Join
 }
 
 #[tokio::test]
+async fn defaults_to_available_parallelism() {
+    let (mut server, addr, _) = start(None, &["server", "127.0.0.1:0", PSK]).await;
+    let (mut client, socks, _) = start(
+        None,
+        &["client", "127.0.0.1:0", &addr.to_string(), PSK, "v4"],
+    )
+    .await;
+    assert_eq!(
+        socks5_echo_roundtrip(socks, b"ping").await.unwrap(),
+        b"ping"
+    );
+    client.kill().await.unwrap();
+    server.kill().await.unwrap();
+}
+
+#[tokio::test]
 async fn worker_pairs_relay_tcp_reuse_and_udp() {
     timeout(Duration::from_secs(30), async {
         for (workers, version, selection) in [
-            (None, "v4", &[][..]),
+            (Some("1"), "v4", &[][..]),
             (Some("2"), "v5", &["5"]),
             (Some("2"), "v6-default", &[]),
             (Some("1"), "v6-unshaped", &["6", "unshaped"]),

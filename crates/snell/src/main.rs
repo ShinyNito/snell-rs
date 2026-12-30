@@ -19,6 +19,13 @@ use tracing_subscriber::util::SubscriberInitExt;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+const MAX_WORKERS: u8 = 64;
+
+fn default_workers() -> NonZeroU8 {
+    let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+    NonZeroU8::new(available.min(usize::from(MAX_WORKERS)) as u8).unwrap()
+}
+
 #[derive(Parser)]
 #[command(name = "snell-rs", version, about = "Snell client/server")]
 struct Cli {
@@ -28,9 +35,9 @@ struct Cli {
     #[arg(
         long,
         global = true,
-        default_value = "1",
-        value_parser = clap::value_parser!(u8).range(..=64).try_map(NonZeroU8::try_from),
-        help = "Run 1–64 single-threaded network workers"
+        default_value_t = default_workers(),
+        value_parser = clap::value_parser!(u8).range(..=i64::from(MAX_WORKERS)).try_map(NonZeroU8::try_from),
+        help = "Network workers (1–64, defaults to available CPU parallelism, capped at 64)"
     )]
     workers: NonZeroU8,
     #[command(subcommand)]
